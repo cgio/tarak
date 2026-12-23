@@ -1,0 +1,15 @@
+#!/system/bin/sh
+MODDIR="/data/adb/modules/tarak"
+if [ "$(id -u)" -ne 0 ]; then
+    exec su -c "sh $MODDIR/system/bin/tk-bt"
+fi
+if ! pm path com.tarak.bt >/dev/null 2>&1; then
+    if [ -f "$MODDIR/TarakBtHelper.apk" ]; then
+        echo "[+] First run: installing TarakBtHelper.apk (com.tarak.bt)..."
+        cp "$MODDIR/TarakBtHelper.apk" /data/local/tmp/TarakBtHelper.apk
+        chmod 644 /data/local/tmp/TarakBtHelper.apk
+        pm install -r -g /data/local/tmp/TarakBtHelper.apk >/dev/null 2>&1
+        rm -f /data/local/tmp/TarakBtHelper.apk
+    fi
+fi
+exec env CLASSPATH="$MODDIR/tarak.jar" app_process /system/bin com.tarak.tools.BluetoothPairTool

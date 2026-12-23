@@ -1,0 +1,15 @@
+# Third-party D8/R8 compiler JAR (see README.md Section 9)
+src/r8.jar
+
+# Release archives (upload under GitHub Releases instead of git history)
+Tarak-v2.5-FireOS8-TWRP.zip
+tarak_v2.5_golden_master.tar.gz
+
+# Private keys & device runtime state
+adbkey
+adbkey.pub
+*.jks
+tk_fw_rules.conf
+tk_ex_noboot
+tk_wi_powersave
+*.new

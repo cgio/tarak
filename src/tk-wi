@@ -1,0 +1,673 @@
+#!/system/bin/sh
+# ==============================================================================
+# TARAK NETWORK & WI-FI UTILITY (tk-wi / tk-net)
+# Kernel nl80211 (iw) Unhashed Scanner + Instant Ctrl+C / Mid-Scan Abort
+# ==============================================================================
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec su -c "$0 $*"
+fi
+
+SCAN_FILE="/data/local/tmp/tk_wifi_list.txt"
+SAVED_FILE="/data/local/tmp/tk_wifi_saved.txt"
+TARAK_JAR="/data/adb/modules/tarak/tarak.jar"
+MOD_DIR="/data/adb/modules/tarak"
+PS_FLAG="$MOD_DIR/tk_wi_powersave"
+IW="/system/bin/iw"
+[ -x "$IW" ] || IW="iw"
+SKIP_NEXT_SCAN=0
+
+ETX_03=$(printf '\003')
+BS_7F=$(printf '\177')
+BS_08=$(printf '\010')
+CR_0D=$(printf '\015')
+LF_0A=$(printf '\012')
+TAB_09=$(printf '\011')
+ESC_1B=$(printf '\033')
+
+
+STTY="stty"
+[ -x /data/adb/magisk/busybox ] && STTY="/data/adb/magisk/busybox stty"
+
+restore_tty() {
+    $STTY echo icanon isig icrnl -igncr -inlcr -istrip -ignpar -parmrk -inpck -iuclc -ixoff -ixany -imaxbel ixon min 1 time 0 2>/dev/null
+}
+
+cleanup_and_exit() {
+    trap - HUP INT TERM EXIT
+    restore_tty
+    rm -f "$SCAN_FILE" "$SAVED_FILE" 2>/dev/null
+    echo ""
+    exit 0
+}
+
+trap 'cleanup_and_exit' HUP INT TERM EXIT
+
+# Interruptible wait: returns 1 if user pressed Esc (skip), exits immediately if user pressed q/Ctrl+C
+interruptible_wait() {
+    SECS="$1"
+    TICKS=$((SECS * 2))
+    $STTY -echo -icanon -iuclc min 0 time 5 2>/dev/null
+    t=0
+    ABORT_WAIT=0
+    while [ "$t" -lt "$TICKS" ]; do
+        if [ ! -t 0 ]; then
+            restore_tty
+            cleanup_and_exit
+        fi
+        k=$(dd bs=1 count=1 2>/dev/null)
+        if [ "$k" = "q" ] || [ "$k" = "Q" ] || [ "$k" = "$ETX_03" ]; then
+            restore_tty
+            cleanup_and_exit
+        elif [ "$k" = "$ESC_1B" ]; then
+            ABORT_WAIT=1
+            break
+        fi
+        t=$((t + 1))
+    done
+    restore_tty
+    return "$ABORT_WAIT"
+}
+
+read_masked_password() {
+    PASS=""
+    ABORT_PASS=0
+    SHOW=0
+    $STTY -echo -icanon -iuclc min 1 time 0 2>/dev/null
+
+    printf "Enter Wi-Fi Password ([Tab] show/hide, [Esc] or empty [Enter] to cancel): " >&2
+    while :; do
+        if [ ! -t 0 ]; then
+            restore_tty
+            cleanup_and_exit
+        fi
+        ch=$(dd bs=1 count=1 2>/dev/null)
+        if [ "$ch" = "$ETX_03" ]; then
+            restore_tty
+            cleanup_and_exit
+        elif [ -z "$ch" ] || [ "$ch" = "$CR_0D" ] || [ "$ch" = "$LF_0A" ]; then
+            break
+        elif [ "$ch" = "$ESC_1B" ]; then
+            ABORT_PASS=1
+            PASS=""
+            break
+        elif [ "$ch" = "$BS_7F" ] || [ "$ch" = "$BS_08" ]; then
+            if [ -n "$PASS" ]; then
+                PASS=${PASS%?}
+                printf '\b \b' >&2
+            fi
+        elif [ "$ch" = "$TAB_09" ]; then
+            len=${#PASS}
+            i=0
+            while [ "$i" -lt "$len" ]; do
+                printf '\b \b' >&2
+                i=$((i + 1))
+            done
+            if [ "$SHOW" -eq 0 ]; then
+                SHOW=1
+                printf '%s' "$PASS" >&2
+            else
+                SHOW=0
+                i=0
+                while [ "$i" -lt "$len" ]; do
+                    printf '*' >&2
+                    i=$((i + 1))
+                done
+            fi
+        else
+            PASS="${PASS}${ch}"
+            if [ "$SHOW" -eq 1 ]; then
+                printf '%s' "$ch" >&2
+            else
+                printf '*' >&2
+            fi
+        fi
+    done
+
+    restore_tty
+    printf '\n' >&2
+}
+
+get_iface_ip() {
+    ip -4 -o addr show "$1" 2>/dev/null | awk '{print $4}' | head -n 1
+}
+
+get_default_gateway() {
+    GW=$(ip route get 1.1.1.1 2>/dev/null | awk '/via/ {for(i=1;i<=NF;i++) if($i=="via") print $(i+1) " (" $(i+3) ")"}' | head -n 1)
+    if [ -z "$GW" ]; then
+        GW=$(ip route show table all 2>/dev/null | awk '/^default via/ {print $3 " (" $5 ")"}' | head -n 1)
+    fi
+    echo "$GW"
+}
+
+wait_for_wlan_ip() {
+    MAX_WAIT="$1"
+    w=0
+    while [ "$w" -lt "$MAX_WAIT" ]; do
+        if [ -n "$(get_iface_ip wlan0)" ]; then
+            break
+        fi
+        interruptible_wait 1 || break
+        w=$((w + 1))
+    done
+}
+
+refresh_saved_networks() {
+    mkdir -p /data/local/tmp 2>/dev/null
+    rm -f "$SAVED_FILE"
+    : > "$SAVED_FILE"
+    cmd wifi list-networks 2>/dev/null | sed '1d' | awk 'NF >= 3 {
+        id=$1; sec=$NF; ssid="";
+        for(i=2;i<NF;i++) ssid=(ssid=="" ? $i : ssid " " $i);
+        printf "%s|%s|%s\n", id, sec, ssid
+    }' > "$SAVED_FILE"
+}
+
+apply_wifi_keepawake() {
+    [ ! -f "$PS_FLAG" ] && "$IW" dev wlan0 set power_save off 2>/dev/null || true
+}
+
+get_private_dns_summary() {
+    _pmode=$(settings get global private_dns_mode 2>/dev/null | tr -d '\r')
+    _pspec=$(settings get global private_dns_specifier 2>/dev/null | tr -d '\r')
+    case "$_pmode" in
+        hostname)
+            if [ -n "$_pspec" ] && [ "$_pspec" != "null" ]; then
+                _dline=$(dumpsys dnsresolver 2>/dev/null | grep -F "name{$_pspec}" | head -n 1)
+                case "$_dline" in
+                    *"status{success}"*) printf 'STRICT -> %s [verified]' "$_pspec" ;;
+                    *"status{fail}"*)    printf 'STRICT -> %s [FAILED]' "$_pspec" ;;
+                    *)                   printf 'STRICT -> %s [pending]' "$_pspec" ;;
+                esac
+            else
+                printf 'STRICT (no hostname set)'
+            fi
+            ;;
+        opportunistic)
+            printf 'AUTO (Opportunistic DoT)'
+            ;;
+        *)
+            printf 'OFF (DHCP / Router DNS)'
+            ;;
+    esac
+}
+
+get_keepawake_summary() {
+    _ps_live=$("$IW" dev wlan0 get power_save 2>/dev/null | awk '{print $NF}')
+    if [ -f "$PS_FLAG" ]; then
+        printf 'OFF (stock radio sleep; live: power_save %s)' "${_ps_live:-n/a}"
+    else
+        printf 'ON (prevents idle ADB/LAN drops; live: power_save %s)' "${_ps_live:-n/a}"
+    fi
+}
+
+private_dns_menu() {
+    echo ""
+    echo "=============================================================================="
+    echo "  PRIVATE DNS (DNS-over-TLS / DoT)"
+    echo "=============================================================================="
+    printf "  Current Status : %s\n" "$(get_private_dns_summary)"
+    echo "------------------------------------------------------------------------------"
+    echo "  [1] Set Custom DoT Hostname (Strict — encrypts across Wi-Fi & Ethernet)"
+    echo "  [2] Automatic (Opportunistic — uses DoT only if network DNS supports it)"
+    echo "  [3] Off (Revert to DHCP / Router DNS)"
+    echo "  [Enter] Back"
+    echo "------------------------------------------------------------------------------"
+    printf "Choice: "
+    read -r dch || return
+    case "$dch" in
+        1)
+            echo ""
+            echo "  Format: hostname only, no https:// (example: dns.quad9.net)"
+            printf "  Enter DoT hostname (or 'q' / empty to cancel): "
+            read -r host || return
+            host=$(printf '%s' "$host" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr 'A-Z' 'a-z')
+            if [ -z "$host" ] || [ "$host" = "q" ]; then
+                echo "[*] Cancelled."
+                return
+            fi
+            case "$host" in
+                *[!a-z0-9.-]*|*..*|.*|*.)
+                    echo "[!] Invalid hostname format: '$host' (enter a plain domain like dns.quad9.net)."
+                    return
+                    ;;
+                *.*) ;;
+                *)
+                    echo "[!] Invalid hostname: '$host' must contain a domain dot."
+                    return
+                    ;;
+            esac
+            echo "[*] Applying Private DNS (Strict): $host ..."
+            settings put global private_dns_specifier "$host"
+            settings put global private_dns_mode hostname
+            _ok=0
+            _fail=0
+            _try=0
+            while [ "$_try" -lt 5 ]; do
+                ping -c 1 -W 1 example.com >/dev/null 2>&1 || true
+                sleep 1
+                _dline=$(dumpsys dnsresolver 2>/dev/null | grep -F "name{$host}" | head -n 1)
+                case "$_dline" in
+                    *"status{success}"*) _ok=1; break ;;
+                    *"status{fail}"*)    _fail=1; break ;;
+                esac
+                _try=$((_try + 1))
+            done
+            if [ "$_ok" -eq 1 ]; then
+                echo "[+] Private DNS (Strict) verified over TLS: $host"
+            else
+                if [ "$_fail" -eq 1 ]; then
+                    echo "[!] Private DNS validation FAILED for '$host' (check spelling or network)."
+                else
+                    echo "[!] Private DNS did not report status{success} yet for '$host'."
+                fi
+                printf "Revert Private DNS to OFF now so DNS is not broken? [Y/n]: "
+                read -r rev || rev="y"
+                case "$rev" in
+                    n|N) echo "[*] Kept Strict Private DNS: $host" ;;
+                    *)
+                        settings put global private_dns_mode off
+                        echo "[+] Reverted Private DNS to OFF (DHCP / Router DNS)."
+                        ;;
+                esac
+            fi
+            ;;
+        2)
+            settings put global private_dns_mode opportunistic
+            echo "[+] Private DNS set to Automatic (Opportunistic)."
+            ;;
+        3)
+            settings put global private_dns_mode off
+            echo "[+] Private DNS disabled (using DHCP / Router DNS)."
+            ;;
+        *) ;;
+    esac
+}
+
+wifi_keepawake_menu() {
+    echo ""
+    echo "=============================================================================="
+    echo "  WI-FI KEEP-AWAKE (IDLE RADIO SLEEP CONTROL)"
+    echo "=============================================================================="
+    echo "  Fire OS puts the Wi-Fi radio to sleep during idle/screensaver, which can"
+    echo "  cause Wi-Fi ADB and LAN tools to fail with 'No route to host'. Because"
+    echo "  this device is wall-powered, keeping Wi-Fi awake prevents these drops."
+    echo "------------------------------------------------------------------------------"
+    printf "  Current State : %s\n" "$(get_keepawake_summary)"
+    echo "  [1] Enable Keep-Awake (recommended — persists across reboots)"
+    echo "  [2] Restore Stock Radio Sleep (persists across reboots)"
+    echo "  [Enter] Back"
+    echo "------------------------------------------------------------------------------"
+    printf "Choice: "
+    read -r pch || return
+    case "$pch" in
+        1)
+            rm -f "$PS_FLAG"
+            "$IW" dev wlan0 set power_save off 2>/dev/null || true
+            echo "[+] Wi-Fi Keep-Awake ENABLED (power_save off)."
+            ;;
+        2)
+            touch "$PS_FLAG"
+            "$IW" dev wlan0 set power_save on 2>/dev/null || true
+            echo "[+] Restored stock Wi-Fi radio sleep (power_save on)."
+            ;;
+        *) ;;
+    esac
+}
+
+print_dashboard() {
+    refresh_saved_networks
+    WIFI_STATUS=$(cmd wifi status 2>/dev/null)
+    if echo "$WIFI_STATUS" | grep -q "Wifi is enabled"; then
+        RADIO_STR="ENABLED"
+    else
+        RADIO_STR="DISABLED"
+    fi
+
+    ACTIVE_SSID=$(echo "$WIFI_STATUS" | grep "Wifi is connected to" | sed 's/Wifi is connected to "\(.*\)"/\1/')
+    WLAN_IP=$(get_iface_ip wlan0)
+    ETH_IP=$(get_iface_ip eth0)
+    GATEWAY=$(get_default_gateway)
+    TCP_PORT=$(getprop service.adb.tcp.port)
+
+    echo ""
+    echo "=============================================================================="
+    echo "                         TARAK NETWORK & WI-FI STATUS                         "
+    echo "=============================================================================="
+    printf "  Wi-Fi Radio    : %s\n" "$RADIO_STR"
+    if [ -n "$ACTIVE_SSID" ]; then
+        printf "  Active Wi-Fi   : Connected to \"%s\"\n" "$ACTIVE_SSID"
+    else
+        printf "  Active Wi-Fi   : Disconnected\n"
+    fi
+    printf "  Wi-Fi IPv4     : %s\n" "${WLAN_IP:-<none>}"
+    printf "  Ethernet (eth0): %s\n" "${ETH_IP:-<unplugged>}"
+    printf "  Default Route  : %s\n" "${GATEWAY:-<none>}"
+
+    if [ -n "$TCP_PORT" ] && [ "$TCP_PORT" != "-1" ] && [ "$TCP_PORT" != "0" ]; then
+        ACTIVE_IP=$(echo "${ETH_IP:-$WLAN_IP}" | cut -d/ -f1)
+        printf "  Network ADB    : ENABLED on TCP:%s (adb connect %s:%s)\n" "$TCP_PORT" "${ACTIVE_IP:-<IP>}" "$TCP_PORT"
+    else
+        printf "  Network ADB    : DISABLED (USB Cable Only)\n"
+    fi
+    printf "  Private DNS    : %s\n" "$(get_private_dns_summary)"
+    printf "  Wi-Fi KeepAwake: %s\n" "$(get_keepawake_summary)"
+
+    echo "------------------------------------------------------------------------------"
+    echo "  [SAVED WI-FI NETWORKS] (Type 's <ID>' to connect directly)"
+    if [ ! -s "$SAVED_FILE" ]; then
+        echo "    (None)"
+    else
+        awk -F'|' -v act="$ACTIVE_SSID" '{
+            tag = ($3 == act && act != "") ? " * [CONNECTED]" : ""
+            printf "    ID %-3s  %-34s  [%-4s]%s\n", $1, "\"" $3 "\"", $2, tag
+        }' "$SAVED_FILE"
+    fi
+    echo "=============================================================================="
+}
+
+scan_and_list() {
+    mkdir -p /data/local/tmp 2>/dev/null
+
+    if ! cmd wifi status 2>/dev/null | grep -q "Wifi is enabled"; then
+        rm -f "$SCAN_FILE"
+        : > "$SCAN_FILE"
+        echo "[*] Wi-Fi radio is currently DISABLED. Press 't' to enable it."
+        SCAN_COUNT=0
+        return
+    fi
+
+    if [ "$SKIP_NEXT_SCAN" -eq 0 ]; then
+        rm -f "$SCAN_FILE"
+        : > "$SCAN_FILE"
+        echo "[+] Scanning nearby Wi-Fi networks (3s — press 'q' to quit, [Esc] to skip wait)..."
+        cmd wifi start-scan >/dev/null 2>&1
+        interruptible_wait 3
+
+        iw dev wlan0 scan dump 2>/dev/null | awk '
+        $1 == "BSS" {
+            if (bssid != "" && ssid != "" && index(ssid, "\\x00") == 0) {
+                band = (freq >= 5000) ? "5GHz" : "2.4GHz"
+                if (!(ssid in best_rssi) || (rssi + 0) > (best_rssi[ssid] + 0)) {
+                    best_rssi[ssid] = rssi
+                    best_bssid[ssid] = bssid
+                    best_band[ssid] = band
+                    best_sec[ssid] = sec
+                }
+            }
+            bssid = toupper(substr($2, 1, 17))
+            freq = 2412
+            rssi = -99
+            ssid = ""
+            sec = "OPEN"
+        }
+        $1 == "freq:" { freq = $2 + 0 }
+        $1 == "signal:" {
+            val = $2
+            sub(/\..*/, "", val)
+            rssi = val + 0
+        }
+        $1 == "SSID:" {
+            line = $0
+            sub(/^[^:]*:[ \t]*/, "", line)
+            gsub(/\|/, " ", line)
+            ssid = line
+        }
+        $1 == "RSN:" || $1 == "WPA:" {
+            if (sec == "OPEN") sec = "WPA2"
+        }
+        /Authentication suites:.*SAE/ { sec = "WPA3" }
+        END {
+            if (bssid != "" && ssid != "" && index(ssid, "\\x00") == 0) {
+                band = (freq >= 5000) ? "5GHz" : "2.4GHz"
+                if (!(ssid in best_rssi) || (rssi + 0) > (best_rssi[ssid] + 0)) {
+                    best_rssi[ssid] = rssi
+                    best_bssid[ssid] = bssid
+                    best_band[ssid] = band
+                    best_sec[ssid] = sec
+                }
+            }
+            for (s in best_rssi) {
+                printf "%d|%s|%s|%s|%s\n", best_rssi[s], best_bssid[s], best_band[s], best_sec[s], s
+            }
+        }' | sort -t'|' -k1,1nr > "$SCAN_FILE"
+    fi
+    SKIP_NEXT_SCAN=0
+
+    SCAN_COUNT=$(wc -l < "$SCAN_FILE" 2>/dev/null | tr -d ' ')
+    echo ""
+    echo "=============================================================================="
+    echo "                         NEARBY WI-FI NETWORKS                                "
+    echo "=============================================================================="
+    if [ "${SCAN_COUNT:-0}" -eq 0 ]; then
+        echo "  (No networks returned in this scan pass — press 'r' to refresh)"
+    else
+        awk -F'|' -v act="$ACTIVE_SSID" -v sf="$SAVED_FILE" '
+        FILENAME == sf {
+            saved_id[$3] = $1
+            next
+        }
+        {
+            status = ""
+            if ($5 == act && act != "") {
+                status = "  <-- [CONNECTED | SAVED ID=" saved_id[$5] "]"
+            } else if ($5 in saved_id) {
+                status = "  <-- [SAVED ID=" saved_id[$5] "]"
+            }
+            printf "  %2d)  %4d dBm   %-17s  [%-6s | %-4s]  \"%s\"%s\n", FNR, $1, $2, $3, $4, $5, status
+        }' "$SAVED_FILE" "$SCAN_FILE"
+    fi
+    echo "=============================================================================="
+}
+
+connect_saved_id() {
+    TARGET_ID="$1"
+    MATCH_LINE=$(awk -F'|' -v id="$TARGET_ID" '$1 == id {print $0}' "$SAVED_FILE")
+    if [ -z "$MATCH_LINE" ]; then
+        echo "[!] Saved Network ID '$TARGET_ID' not found."
+        SKIP_NEXT_SCAN=1
+        return
+    fi
+    SAVED_SSID=$(echo "$MATCH_LINE" | cut -d'|' -f3-)
+    echo "[+] Connecting to saved network ID $TARGET_ID (\"$SAVED_SSID\")..."
+    CLASSPATH="$TARAK_JAR" app_process /system/bin com.tarak.tools.WifiTool enable "$TARGET_ID" >/dev/null 2>&1
+    echo "[+] Waiting for WPA handshake & DHCP lease (up to 8s)..."
+    interruptible_wait 2
+    wait_for_wlan_ip 6
+    apply_wifi_keepawake
+}
+
+connect_ssid() {
+    TARGET_SSID="$1"
+    TARGET_SEC="$2"
+    HIDDEN_FLAG="$3"
+
+    EXISTING_ID=$(awk -F'|' -v s="$TARGET_SSID" '$3 == s {print $1; exit}' "$SAVED_FILE")
+    if [ -n "$EXISTING_ID" ] && [ -z "$HIDDEN_FLAG" ]; then
+        printf "Network \"%s\" is already saved (ID %s). Use saved credentials? [Y/n/q]: " "$TARGET_SSID" "$EXISTING_ID"
+        read -r use_saved || cleanup_and_exit
+        case "$use_saved" in
+            q|Q)
+                echo "[*] Cancelled."
+                SKIP_NEXT_SCAN=1
+                return
+                ;;
+            n|N)
+                ;;
+            *)
+                connect_saved_id "$EXISTING_ID"
+                return
+                ;;
+        esac
+    fi
+
+    case "$TARGET_SEC" in
+        WPA3|wpa3) SEC_ARG="wpa3" ;;
+        WPA2|wpa2|WEP|wep) SEC_ARG="wpa2" ;;
+        OWE|owe) SEC_ARG="owe" ;;
+        *) SEC_ARG="open" ;;
+    esac
+
+    echo ""
+    echo "[*] Target SSID : \"$TARGET_SSID\" (Security: $SEC_ARG)"
+    if [ "$SEC_ARG" = "open" ] || [ "$SEC_ARG" = "owe" ]; then
+        printf "Confirm connecting to OPEN network \"%s\"? [y/N]: " "$TARGET_SSID"
+        read -r conf_open || cleanup_and_exit
+        if [ "$conf_open" != "y" ] && [ "$conf_open" != "Y" ]; then
+            echo "[*] Cancelled."
+            SKIP_NEXT_SCAN=1
+            return
+        fi
+        cmd wifi connect-network "$TARGET_SSID" "$SEC_ARG" $HIDDEN_FLAG
+    else
+        read_masked_password
+        if [ "$ABORT_PASS" -eq 1 ] || [ -z "$PASS" ]; then
+            echo "[*] Cancelled — returning to main menu."
+            SKIP_NEXT_SCAN=1
+            return
+        fi
+        cmd wifi connect-network "$TARGET_SSID" "$SEC_ARG" "$PASS" $HIDDEN_FLAG
+    fi
+
+    echo "[+] Waiting for WPA handshake & DHCP lease (up to 8s)..."
+    interruptible_wait 2
+    wait_for_wlan_ip 6
+    apply_wifi_keepawake
+}
+
+while :; do
+    if [ ! -t 0 ]; then
+        cleanup_and_exit
+    fi
+
+    print_dashboard
+    scan_and_list
+
+    echo ""
+    if [ "${SCAN_COUNT:-0}" -gt 0 ]; then
+        printf "Select [1-%s] connect, 's <ID>' saved, 'm' manual, 't' Wi-Fi, 'd' forget, 'n' DNS, 'p' Keep-Awake, 'a' Net-ADB, 'r' rescan, 'q' quit: " "$SCAN_COUNT"
+    else
+        printf "Options: 's <ID>' saved, 't' Wi-Fi, 'm' manual, 'd' forget, 'n' DNS, 'p' Keep-Awake, 'a' Net-ADB, 'r' rescan, 'q' quit: "
+    fi
+
+    if ! read -r choice; then
+        cleanup_and_exit
+    fi
+    choice=$(echo "$choice" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+    case "$choice" in
+        q|Q)
+            cleanup_and_exit
+            ;;
+        r|R|"")
+            SKIP_NEXT_SCAN=0
+            continue
+            ;;
+        s\ *|S\ *)
+            sid=$(echo "$choice" | awk '{print $2}')
+            connect_saved_id "$sid"
+            ;;
+        s|S)
+            printf "Enter Saved Network ID to connect (or 'q' to cancel): "
+            read -r sid || cleanup_and_exit
+            if [ -n "$sid" ] && [ "$sid" != "q" ] && [ "$sid" != "Q" ]; then
+                connect_saved_id "$sid"
+            else
+                SKIP_NEXT_SCAN=1
+            fi
+            ;;
+        t|T)
+            if cmd wifi status 2>/dev/null | grep -q "Wifi is enabled"; then
+                echo "[+] Disabling Wi-Fi radio..."
+                cmd wifi set-wifi-enabled disabled
+                interruptible_wait 1
+            else
+                echo "[+] Enabling Wi-Fi radio and waiting for auto-reconnect (up to 8s)..."
+                cmd wifi set-wifi-enabled enabled
+                interruptible_wait 2
+                wait_for_wlan_ip 6
+                apply_wifi_keepawake
+            fi
+            ;;
+        d|D)
+            printf "Enter Saved Network ID or SSID to forget (or 'q' / empty to cancel): "
+            read -r netid || cleanup_and_exit
+            netid=$(echo "$netid" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [ -z "$netid" ] || [ "$netid" = "q" ] || [ "$netid" = "Q" ]; then
+                echo "[*] Cancelled."
+            else
+                target_id=""
+                case "$netid" in
+                    *[!0-9]*)
+                        target_id=$(awk -F'|' -v s="$netid" '{ssid=$0; sub(/^[^|]*\|[^|]*\|/, "", ssid); if (ssid == s) {print $1; exit}}' "$SAVED_FILE" 2>/dev/null)
+                        ;;
+                    *)
+                        target_id="$netid"
+                        ;;
+                esac
+                if [ -n "$target_id" ]; then
+                    cmd wifi forget-network "$target_id"
+                else
+                    echo "[!] Saved network \"$netid\" not found (enter a numeric ID or exact saved SSID)."
+                fi
+            fi
+            SKIP_NEXT_SCAN=1
+            ;;
+        m|M)
+            printf "Enter SSID name (or 'q' / empty to cancel): "
+            read -r m_ssid || cleanup_and_exit
+            if [ -z "$m_ssid" ] || [ "$m_ssid" = "q" ] || [ "$m_ssid" = "Q" ]; then
+                echo "[*] Cancelled."
+                SKIP_NEXT_SCAN=1
+                continue
+            fi
+            printf "Security type [wpa2 / wpa3 / open] (default: wpa2, 'q' to cancel): "
+            read -r m_sec || cleanup_and_exit
+            if [ "$m_sec" = "q" ] || [ "$m_sec" = "Q" ]; then
+                echo "[*] Cancelled."
+                SKIP_NEXT_SCAN=1
+                continue
+            fi
+            [ -z "$m_sec" ] && m_sec="wpa2"
+            printf "Is this a hidden SSID? [y/N]: "
+            read -r m_hid || cleanup_and_exit
+            h_flag=""
+            if [ "$m_hid" = "y" ] || [ "$m_hid" = "Y" ]; then
+                h_flag="-h"
+            fi
+            connect_ssid "$m_ssid" "$m_sec" "$h_flag"
+            ;;
+        n|N)
+            private_dns_menu
+            SKIP_NEXT_SCAN=1
+            ;;
+        p|P)
+            wifi_keepawake_menu
+            SKIP_NEXT_SCAN=1
+            ;;
+        a|A)
+            CUR_TCP=$(getprop service.adb.tcp.port)
+            if [ "$CUR_TCP" = "5555" ]; then
+                echo "[+] Disabling Network ADB (reverting to USB-only; ADB session will reconnect)..."
+                setprop service.adb.tcp.port -1
+            else
+                echo "[+] Enabling Network ADB on TCP port 5555 (ADB session will reconnect)..."
+                setprop service.adb.tcp.port 5555
+            fi
+            (trap '' HUP; sleep 1; stop adbd; start adbd) </dev/null >/dev/null 2>&1 &
+            cleanup_and_exit
+            ;;
+        *)
+            if echo "$choice" | grep -qE '^[0-9]+$'; then
+                if [ "$choice" -ge 1 ] && [ "$choice" -le "${SCAN_COUNT:-0}" ]; then
+                    LINE=$(sed -n "${choice}p" "$SCAN_FILE")
+                    SEL_SEC=$(echo "$LINE" | cut -d'|' -f4)
+                    SEL_SSID=$(echo "$LINE" | cut -d'|' -f5-)
+                    connect_ssid "$SEL_SSID" "$SEL_SEC" ""
+                fi
+            else
+                SKIP_NEXT_SCAN=1
+            fi
+            ;;
+    esac
+done

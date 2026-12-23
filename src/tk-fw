@@ -1,0 +1,591 @@
+#!/system/bin/sh
+# tk-fw — Tarak On-Demand Endpoint Scanner, Socket Observer & Firewall Manager
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec su -c "/data/adb/modules/tarak/system/bin/tk-fw $*"
+fi
+
+BB="/data/adb/magisk/busybox"
+MOD_DIR="/data/adb/modules/tarak"
+HOSTS="$MOD_DIR/system/etc/hosts"
+RULES="$MOD_DIR/tk_fw_rules.conf"
+MARKER="# === TK-FW USER BLOCKLIST ==="
+CHAIN="TK_FW_OUT"
+TMP_DIR="/dev/tk_fw_$$"
+
+WATCH_UID=""
+WATCH_MARK="31232"
+
+clear_watch_rules() {
+    if [ -n "$WATCH_UID" ]; then
+        iptables  -w -t mangle -D OUTPUT -m owner --uid-owner "$WATCH_UID" -j CONNMARK --set-mark "$WATCH_MARK" 2>/dev/null || true
+        ip6tables -w -t mangle -D OUTPUT -m owner --uid-owner "$WATCH_UID" -j CONNMARK --set-mark "$WATCH_MARK" 2>/dev/null || true
+        WATCH_UID=""
+    fi
+}
+
+cleanup() { clear_watch_rules; rm -rf "$TMP_DIR" 2>/dev/null; }
+trap 'cleanup; exit 0' HUP INT TERM EXIT
+mkdir -p "$TMP_DIR"
+
+ensure_files() {
+    [ -f "$RULES" ] || : > "$RULES"
+    if ! grep -qxF "$MARKER" "$HOSTS" 2>/dev/null; then
+        printf "\n%s\n" "$MARKER" >> "$HOSTS"
+    fi
+}
+
+# Preserve Magisk bind-mount inode on /system/etc/hosts by writing in-place (never mv)
+hosts_write_inplace() {
+    cat "$1" > "$HOSTS"
+}
+
+is_domain_blocked() {
+    grep -qE "^0\.0\.0\.0[[:space:]]+$1([[:space:]]|$)" "$HOSTS" 2>/dev/null
+}
+
+add_domain_block() {
+    dom=$(printf '%s' "$1" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9.-')
+    [ -z "$dom" ] && return 1
+    if is_domain_blocked "$dom"; then
+        echo "  [=] Already blocked: $dom"
+        return 0
+    fi
+    ensure_files
+    printf "0.0.0.0 %s\n" "$dom" >> "$HOSTS"
+    echo "  [+] Sinkholed live in hosts: $dom"
+}
+
+remove_domain_block() {
+    dom="$1"
+    $BB awk -v m="$MARKER" -v d="$dom" '
+        $0 == m { in_u = 1; print; next }
+        in_u && $1 == "0.0.0.0" && $2 == d { next }
+        { print }
+    ' "$HOSTS" > "$TMP_DIR/hosts.new" && hosts_write_inplace "$TMP_DIR/hosts.new"
+    echo "  [-] Unblocked domain: $dom"
+}
+
+apply_iptables_rules() {
+    ensure_files
+    for bin in iptables ip6tables; do
+        "$bin" -w -N "$CHAIN" 2>/dev/null || "$bin" -w -F "$CHAIN" 2>/dev/null
+        "$bin" -w -C OUTPUT -j "$CHAIN" 2>/dev/null || "$bin" -w -I OUTPUT 1 -j "$CHAIN" 2>/dev/null
+    done
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        case "$line" in \#*) continue ;; esac
+        kind=$(printf '%s\n' "$line" | $BB awk '{print $1}')
+        val=$(printf '%s\n' "$line" | $BB awk '{print $2}')
+        case "$kind" in
+            IP)
+                case "$val" in
+                    *:*) ip6tables -w -A "$CHAIN" -d "$val" -j REJECT 2>/dev/null || ip6tables -w -A "$CHAIN" -d "$val" -j DROP 2>/dev/null ;;
+                    *)   iptables  -w -A "$CHAIN" -d "$val" -j REJECT 2>/dev/null || iptables  -w -A "$CHAIN" -d "$val" -j DROP 2>/dev/null ;;
+                esac
+                ;;
+            UID)
+                uid=$(cmd package list packages -U "$val" 2>/dev/null | sed -n 's/.*uid://p' | tr -d '\r')
+                if [ -n "$uid" ]; then
+                    iptables  -w -A "$CHAIN" -m owner --uid-owner "$uid" ! -d 127.0.0.0/8 -j REJECT 2>/dev/null
+                    ip6tables -w -A "$CHAIN" -m owner --uid-owner "$uid" ! -d ::1/128 -j REJECT 2>/dev/null
+                fi
+                ;;
+        esac
+    done < "$RULES"
+}
+
+add_rule() {
+    kind="$1"; val="$2"
+    ensure_files
+    if grep -qxF "$kind $val" "$RULES" 2>/dev/null; then
+        echo "  [=] Rule already exists: $kind $val"
+        return 0
+    fi
+    printf "%s %s\n" "$kind" "$val" >> "$RULES"
+    apply_iptables_rules
+    echo "  [+] Applied & persisted rule: $kind $val"
+}
+
+remove_rule_line() {
+    target="$1"
+    grep -vxF "$target" "$RULES" > "$TMP_DIR/rules.new" 2>/dev/null || : > "$TMP_DIR/rules.new"
+    cat "$TMP_DIR/rules.new" > "$RULES"
+    apply_iptables_rules
+    echo "  [-] Removed rule: $target"
+}
+
+# Non-interactive boot restore mode for service.sh
+if [ "${1:-}" = "--restore" ]; then
+    apply_iptables_rules
+    exit 0
+fi
+
+scan_apk_menu() {
+    echo ""
+    echo "--- Installed User Packages ---"
+    pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' | $BB sort > "$TMP_DIR/pkgs.txt"
+    n=0
+    while IFS= read -r p; do
+        [ -z "$p" ] && continue
+        n=$((n + 1))
+        printf "  %2d) %s\n" "$n" "$p"
+    done < "$TMP_DIR/pkgs.txt"
+    echo ""
+    printf "Select package # (or type full package name, Enter to cancel): "
+    read -r pick || return
+    [ -z "$pick" ] && return
+
+    case "$pick" in
+        *[!0-9]*) pkg="$pick" ;;
+        *)        pkg=$(sed -n "${pick}p" "$TMP_DIR/pkgs.txt") ;;
+    esac
+    [ -z "$pkg" ] && { echo "Invalid selection."; return; }
+
+    apk=$(pm path "$pkg" 2>/dev/null | head -n 1 | cut -d: -f2 | tr -d '\r')
+    [ -z "$apk" ] && { echo "APK not found for $pkg"; return; }
+
+    echo "[*] Scanning $pkg ($apk)..."
+    $BB unzip -p "$apk" 'classes*.dex' '*.json' 2>/dev/null \
+        | $BB strings -n 8 \
+        | $BB awk '
+            {
+                s = $0
+                while (match(s, /https?:\/\/[A-Za-z0-9.-]+/)) {
+                    u = substr(s, RSTART, RLENGTH)
+                    s = substr(s, RSTART + RLENGTH)
+                    sub(/^https?:\/\//, "", u)
+                    h = tolower(u)
+                    sub(/[-.]+$/, "", h)
+                    if (h ~ /\./ && h !~ /^[0-9.]+$/ && h !~ /^\./ && h !~ /\.$/) {
+                        if (h !~ /(schemas\.android\.com|www\.w3\.org|apache\.org|xmlpull\.org|ns\.adobe\.com|localhost|example\.com|example\.org|purl\.org|creativecommons\.org)/) {
+                            seen[h] = 1
+                        }
+                    }
+                }
+            }
+            END { for (h in seen) print h }
+        ' | $BB sort -u > "$TMP_DIR/domains_all.txt"
+
+    total=$(wc -l < "$TMP_DIR/domains_all.txt" | tr -d ' ')
+    if [ "$total" -eq 0 ]; then
+        echo ""
+        echo "=== Static External Domains in $pkg (0 found) ==="
+        return
+    fi
+
+    filter=""
+    blocked_any=0
+    if [ "$total" -gt 40 ]; then
+        echo "  [*] Found $total unique domains."
+        printf "Optional keyword filter (e.g. 'firebase|sentry|supabase', Enter for all): "
+        read -r filter || return
+    fi
+
+    while true; do
+        if [ -n "$filter" ]; then
+            $BB grep -iE "$filter" "$TMP_DIR/domains_all.txt" > "$TMP_DIR/domains.txt" 2>/dev/null || : > "$TMP_DIR/domains.txt"
+        else
+            cp "$TMP_DIR/domains_all.txt" "$TMP_DIR/domains.txt"
+        fi
+
+        cnt=$(wc -l < "$TMP_DIR/domains.txt" | tr -d ' ')
+        echo ""
+        if [ -n "$filter" ]; then
+            echo "=== Static External Domains in $pkg ($cnt / $total matching '$filter') ==="
+        else
+            echo "=== Static External Domains in $pkg ($total found) ==="
+        fi
+
+        if [ "$cnt" -eq 0 ]; then
+            echo "  (no domains matched '$filter')"
+        else
+            i=0
+            while IFS= read -r d; do
+                i=$((i + 1))
+                if is_domain_blocked "$d"; then
+                    printf "  %3d) [BLOCKED] %s\n" "$i" "$d"
+                else
+                    printf "  %3d) [ OPEN  ] %s\n" "$i" "$d"
+                fi
+            done < "$TMP_DIR/domains.txt"
+        fi
+
+        echo ""
+        printf "Block #(s) (e.g. '3 7') | [f <word>] Filter | [a] All | [Enter] Done: "
+        read -r input || break
+        [ -z "$input" ] && break
+
+        cmd=$(printf '%s\n' "$input" | $BB awk '{print $1}')
+        arg=$(printf '%s\n' "$input" | $BB sed -n 's/^[^[:space:]]*[[:space:]]\+//p')
+        case "$cmd" in
+            f|F)
+                if [ -n "$arg" ]; then
+                    filter="$arg"
+                else
+                    printf "Keyword / regex filter (Enter to clear): "
+                    read -r filter || break
+                fi
+                ;;
+            a|A)
+                filter=""
+                ;;
+            *)
+                for k in $input; do
+                    case "$k" in *[!0-9]*) continue ;; esac
+                    d=$(sed -n "${k}p" "$TMP_DIR/domains.txt")
+                    if [ -n "$d" ]; then
+                        add_domain_block "$d"
+                        blocked_any=1
+                    fi
+                done
+                ;;
+        esac
+    done
+
+    if [ "$blocked_any" -eq 1 ]; then
+        printf "Force-stop %s now to flush cached DNS? [y/N]: " "$pkg"
+        read -r yn || return
+        case "$yn" in y|Y) am force-stop "$pkg" 2>/dev/null && echo "  [*] Stopped $pkg" ;; esac
+    fi
+}
+
+live_sockets_menu() {
+    while true; do
+        $BB awk '
+            BEGIN {
+                st["01"]="ESTAB";     st["02"]="SYN_SENT";  st["03"]="SYN_RECV"
+                st["04"]="FIN_WAIT1"; st["05"]="FIN_WAIT2"; st["06"]="TIME_WAIT"
+                st["07"]="CLOSE";     st["08"]="CLOSE_WAIT";st["09"]="LAST_ACK"
+                st["0A"]="LISTEN";    st["0B"]="CLOSING"
+            }
+            function h2d(s,   i,c,v,n) {
+                n = 0; s = tolower(s)
+                for (i = 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    v = index("0123456789abcdef", c) - 1
+                    if (v >= 0) n = n * 16 + v
+                }
+                return n
+            }
+            function dec4(h) {
+                return h2d(substr(h,7,2)) "." h2d(substr(h,5,2)) "." h2d(substr(h,3,2)) "." h2d(substr(h,1,2))
+            }
+            function dec6(h,   out,w,i) {
+                if (toupper(substr(h,1,24)) == "0000000000000000FFFF0000") return dec4(substr(h,25,8))
+                if (h == "00000000000000000000000000000000" || h == "00000000000000000000000001000000") return "LOCAL"
+                out = ""
+                for (i = 0; i < 4; i++) {
+                    w = tolower(substr(h, i*8+1, 8))
+                    out = out (i ? ":" : "") substr(w,7,2) substr(w,5,2) ":" substr(w,3,2) substr(w,1,2)
+                }
+                return out
+            }
+            ARGIND == 1 { pkg[$2] = $1; next }
+            FNR == 1 { next }
+            {
+                split($3, a, ":")
+                if (length(a[1]) == 8) ip = dec4(a[1])
+                else if (length(a[1]) == 32) ip = dec6(a[1])
+                else next
+                port = h2d(a[2])
+                if (port == 0 || ip == "LOCAL" || ip == "0.0.0.0" || ip ~ /^127\./) next
+                proto = FILENAME; sub(/.*\//, "", proto)
+                shex = toupper($4)
+                state = (shex in st) ? st[shex] : shex
+                if (proto ~ /^udp/ && shex == "07") state = "UDP"
+                uid = $8
+                if (shex == "06" && uid == "0") {
+                    name = "(closed/TIME_WAIT)"
+                } else if (uid in pkg) {
+                    name = pkg[uid]
+                } else if (uid == "0") {
+                    name = "uid:0 (root)"
+                } else {
+                    name = "uid:" uid
+                }
+                key = name "|" proto "|" state "|" ip "|" port
+                if (!(key in seen)) {
+                    seen[key] = 1
+                    print name "\t" proto "\t" state "\t" ip "\t" port
+                }
+            }
+        ' /data/system/packages.list /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 2>/dev/null \
+        | $BB sort -u > "$TMP_DIR/socks.txt"
+
+        echo ""
+        echo "=== Live Non-Local Sockets ==="
+        cnt=$(wc -l < "$TMP_DIR/socks.txt" | tr -d ' ')
+        if [ "$cnt" -eq 0 ]; then
+            echo "  (no active external sockets right now)"
+        else
+            i=0
+            while IFS='	' read -r name proto state ip port; do
+                i=$((i + 1))
+                printf "  %2d) %-30s %-4s %-10s %s:%s\n" "$i" "$name" "$proto" "$state" "$ip" "$port"
+            done < "$TMP_DIR/socks.txt"
+        fi
+        echo ""
+        printf "[r] Refresh | [i <#>] Block IP | [a <#>] Block App UID | [Enter] Back: "
+        read -r act num || return
+        case "$act" in
+            r|R) continue ;;
+            i|I)
+                [ -z "$num" ] && continue
+                ip=$(sed -n "${num}p" "$TMP_DIR/socks.txt" | $BB awk -F'\t' '{print $4}')
+                [ -n "$ip" ] && add_rule IP "$ip"
+                ;;
+            a|A)
+                [ -z "$num" ] && continue
+                app=$(sed -n "${num}p" "$TMP_DIR/socks.txt" | $BB awk -F'\t' '{print $1}')
+                case "$app" in
+                    uid:*|\(closed/*) echo "  [!] Cannot block raw/closed socket ($app) by UID." ;;
+                    *)                [ -n "$app" ] && add_rule UID "$app" ;;
+                esac
+                ;;
+            *) return ;;
+        esac
+    done
+}
+
+watch_app_menu() {
+    pkg="${1:-}"
+    if [ -z "$pkg" ]; then
+        echo ""
+        echo "--- Installed User Packages ---"
+        pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' | $BB sort > "$TMP_DIR/pkgs.txt"
+        n=0
+        while IFS= read -r p; do
+            [ -z "$p" ] && continue
+            n=$((n + 1))
+            printf "  %2d) %s\n" "$n" "$p"
+        done < "$TMP_DIR/pkgs.txt"
+        echo ""
+        printf "Select package # (or type full package name, Enter to cancel): "
+        read -r pick || return
+        [ -z "$pick" ] && return
+        case "$pick" in
+            *[!0-9]*) pkg="$pick" ;;
+            *)        pkg=$(sed -n "${pick}p" "$TMP_DIR/pkgs.txt") ;;
+        esac
+    fi
+    [ -z "$pkg" ] && { echo "Invalid selection."; return; }
+
+    uid=$(cmd package list packages -U "$pkg" 2>/dev/null | sed -n 's/.*uid://p' | tr -d '\r' | head -n 1)
+    if [ -z "$uid" ]; then
+        echo "  [!] Package not found or no UID: $pkg"
+        return
+    fi
+
+    if [ ! -r /proc/net/nf_conntrack ]; then
+        echo "  [!] /proc/net/nf_conntrack is not readable on this kernel."
+        return
+    fi
+
+    WATCH_UID="$uid"
+    iptables  -w -t mangle -I OUTPUT 1 -m owner --uid-owner "$uid" -j CONNMARK --set-mark "$WATCH_MARK" 2>/dev/null
+    ip6tables -w -t mangle -I OUTPUT 1 -m owner --uid-owner "$uid" -j CONNMARK --set-mark "$WATCH_MARK" 2>/dev/null
+
+    : > "$TMP_DIR/watch_seen.txt"
+    echo ""
+    echo "=== Watching Live Outbound Connections: $pkg (UID $uid) ==="
+    echo "  Launch or use the app now to capture short-lived dynamic bursts."
+    echo "  Zero external DNS queries are sent by this watcher."
+    echo "  Press [Enter] when finished to stop & review captured endpoints."
+    echo ""
+
+    WATCH_STOP=0
+    idx=0
+    while [ "$WATCH_STOP" -eq 0 ]; do
+        $BB awk -v m="mark=$WATCH_MARK" '
+            index($0, m) > 0 {
+                ok = 0
+                for (i = 1; i <= NF; i++) {
+                    if ($i == m) { ok = 1; break }
+                }
+                if (!ok) next
+                proto = $3
+                dst = ""; dport = "-"
+                for (i = 4; i <= NF; i++) {
+                    if (dst == "" && substr($i, 1, 4) == "dst=") dst = substr($i, 5)
+                    else if (dport == "-" && substr($i, 1, 6) == "dport=") { dport = substr($i, 7); break }
+                }
+                if (dst == "" || dst ~ /^127\./ || dst == "0.0.0.0" || dst == "::1" || dst == "0000:0000:0000:0000:0000:0000:0000:0001") next
+                print proto "|" dst "|" dport
+            }
+        ' /proc/net/nf_conntrack 2>/dev/null | $BB sort -u > "$TMP_DIR/watch_cur.txt"
+
+        while IFS='|' read -r proto ip port; do
+            [ -z "$ip" ] && continue
+            key="$proto|$ip|$port"
+            if ! grep -qxF "$key" "$TMP_DIR/watch_seen.txt" 2>/dev/null; then
+                printf '%s\n' "$key" >> "$TMP_DIR/watch_seen.txt"
+                idx=$((idx + 1))
+                ts=$(date +%H:%M:%S)
+                if grep -qxF "IP $ip" "$RULES" 2>/dev/null; then
+                    st="[BLOCKED]"
+                else
+                    st="[ OPEN  ]"
+                fi
+                printf "  [%s] %2d) %-4s %-40s %s\n" "$ts" "$idx" "$proto" "${ip}:${port}" "$st"
+            fi
+        done < "$TMP_DIR/watch_cur.txt"
+
+        if [ -t 0 ]; then
+            if read -r -t 1 _stop_key; then
+                WATCH_STOP=1
+            fi
+        else
+            sleep 1
+        fi
+    done
+
+    clear_watch_rules
+    echo ""
+    echo "[*] Watch stopped (temporary conntrack mark rules removed)."
+
+    cnt=$(wc -l < "$TMP_DIR/watch_seen.txt" | tr -d ' ')
+    if [ "$cnt" -eq 0 ]; then
+        echo "  (no external connections captured for $pkg)"
+        return
+    fi
+
+    while true; do
+        echo ""
+        echo "=== Captured Unique Endpoints for $pkg ($cnt) ==="
+        i=0
+        while IFS='|' read -r proto ip port; do
+            i=$((i + 1))
+            if grep -qxF "IP $ip" "$RULES" 2>/dev/null; then
+                st="[BLOCKED]"
+            else
+                st="[ OPEN  ]"
+            fi
+            printf "  %2d) %s %-4s %s:%s\n" "$i" "$st" "$proto" "$ip" "$port"
+        done < "$TMP_DIR/watch_seen.txt"
+        echo ""
+        printf "[i <# ...>] Block IP(s) | [a] Block App UID (%s) | [Enter] Back: " "$pkg"
+        read -r act rest || return
+        case "$act" in
+            i|I)
+                for k in $rest; do
+                    case "$k" in *[!0-9]*) continue ;; esac
+                    ip=$(sed -n "${k}p" "$TMP_DIR/watch_seen.txt" | cut -d'|' -f2)
+                    [ -n "$ip" ] && add_rule IP "$ip"
+                done
+                ;;
+            a|A)
+                add_rule UID "$pkg"
+                ;;
+            *) return ;;
+        esac
+    done
+}
+
+manual_block_menu() {
+    echo ""
+    echo "Formats:  domain.com   |   1.2.3.4   |   uid com.example.app"
+    printf "Target to block (Enter to cancel): "
+    read -r a b || return
+    [ -z "$a" ] && return
+    if [ "$a" = "uid" ] && [ -n "$b" ]; then
+        add_rule UID "$b"
+    elif printf '%s' "$a" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$|:'; then
+        add_rule IP "$a"
+    else
+        add_domain_block "$a"
+    fi
+}
+
+unblock_menu() {
+    ensure_files
+    : > "$TMP_DIR/user_rules.txt"
+    $BB awk -v m="$MARKER" '
+        $0 == m { in_u = 1; next }
+        in_u && $1 == "0.0.0.0" && $2 != "" { print "HOST " $2 }
+    ' "$HOSTS" >> "$TMP_DIR/user_rules.txt"
+    $BB awk 'NF >= 2 && $1 !~ /^#/ { print $1 " " $2 }' "$RULES" >> "$TMP_DIR/user_rules.txt"
+
+    cnt=$(wc -l < "$TMP_DIR/user_rules.txt" | tr -d ' ')
+    echo ""
+    echo "=== User Blocklist ($cnt entries) ==="
+    if [ "$cnt" -eq 0 ]; then
+        echo "  (empty — core Tarak hosts remain untouched)"
+        return
+    fi
+    i=0
+    while IFS= read -r row; do
+        i=$((i + 1))
+        printf "  %2d) %s\n" "$i" "$row"
+    done < "$TMP_DIR/user_rules.txt"
+    echo ""
+    printf "Remove entry #(s) separated by spaces (Enter to cancel): "
+    read -r nums || return
+    [ -z "$nums" ] && return
+    for k in $nums; do
+        case "$k" in *[!0-9]*) continue ;; esac
+        row=$(sed -n "${k}p" "$TMP_DIR/user_rules.txt")
+        [ -z "$row" ] && continue
+        kind=$(printf '%s\n' "$row" | $BB awk '{print $1}')
+        val=$(printf '%s\n' "$row" | $BB awk '{print $2}')
+        if [ "$kind" = "HOST" ]; then
+            remove_domain_block "$val"
+        else
+            remove_rule_line "$kind $val"
+        fi
+    done
+}
+
+core_hosts_menu() {
+    echo ""
+    echo "=== Core Tarak Hosts (Read-Only) ==="
+    $BB awk -v m="$MARKER" '
+        $0 == m { exit }
+        /^#/ { print "  " $0; next }
+        $1 == "0.0.0.0" && $2 != "" { n++; printf "  %3d) %s\n", n, $2 }
+    ' "$HOSTS"
+    echo ""
+    printf "Press Enter to return..."
+    read -r _ || true
+}
+
+# Non-interactive / direct burst watch mode
+ensure_files
+if [ "${1:-}" = "--watch" ]; then
+    shift
+    watch_app_menu "${1:-}"
+    exit 0
+fi
+
+# Interactive dashboard loop
+while true; do
+    core_cnt=$($BB awk -v m="$MARKER" '$0==m{exit} $1=="0.0.0.0"{c++} END{print c+0}' "$HOSTS")
+    user_cnt=$($BB awk -v m="$MARKER" '$0==m{u=1;next} u && $1=="0.0.0.0"{c++} END{print c+0}' "$HOSTS")
+    ipt_cnt=$($BB awk 'NF>=2 && $1!~/^#/{c++} END{print c+0}' "$RULES")
+    echo ""
+    echo "============================================================"
+    echo "  TARAK FIREWALL & ENDPOINT INSPECTOR (tk-fw)"
+    echo "============================================================"
+    echo "  Core Tarak Hosts : $core_cnt   |   User Hosts : $user_cnt   |   IP/UID Rules : $ipt_cnt"
+    echo "------------------------------------------------------------"
+    echo "  [s] Scan an installed app APK for external domains"
+    echo "  [l] Live per-app socket observer (IPv4 + IPv6)"
+    echo "  [w] Watch an app's live connections (conntrack burst capture)"
+    echo "  [b] Manually block a domain, IP, or app UID"
+    echo "  [u] View / unblock user rules"
+    echo "  [c] View core Tarak hosts (read-only)"
+    echo "  [q] Quit"
+    echo "------------------------------------------------------------"
+    printf "Choice: "
+    read -r ch || break
+    case "$ch" in
+        s|S) scan_apk_menu ;;
+        l|L) live_sockets_menu ;;
+        w|W) watch_app_menu ;;
+        b|B) manual_block_menu ;;
+        u|U) unblock_menu ;;
+        c|C) core_hosts_menu ;;
+        q|Q) break ;;
+    esac
+done

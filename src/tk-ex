@@ -1,0 +1,963 @@
+#!/system/bin/sh
+# ==============================================================================
+# tk-ex — Tarak External USB Storage Utility (exFAT / ext4 / Multi-Drive)
+# Zero background polling. Mounts exFAT via static libfuse3 (u:object_r:fuseblk:s0)
+# with global namespace propagation and true capacity reporting.
+# ==============================================================================
+
+MODDIR="/data/adb/modules/tarak"
+SELF="$MODDIR/system/bin/tk-ex"
+[ -f "$SELF" ] || SELF="$0"
+
+# Ensure root in PID 1 global mount namespace (required for app visibility)
+NEED_REEXEC=0
+if [ "$(id -u)" -ne 0 ]; then
+    NEED_REEXEC=1
+else
+    MY_NS=$(readlink /proc/self/ns/mnt 2>/dev/null)
+    INIT_NS=$(readlink /proc/1/ns/mnt 2>/dev/null)
+    if [ -n "$INIT_NS" ] && [ "$MY_NS" != "$INIT_NS" ]; then
+        NEED_REEXEC=1
+    fi
+fi
+
+if [ "${TK_EX_NS_OK:-0}" != "1" ] && [ "$NEED_REEXEC" -eq 1 ]; then
+    QARGS=""
+    for arg in "$@"; do
+        esc=$(printf '%s' "$arg" | sed "s/'/'\\\\''/g")
+        QARGS="$QARGS '$esc'"
+    done
+    exec su -mm -c "TK_EX_NS_OK=1 exec sh '$SELF'$QARGS"
+fi
+
+BB="/data/adb/magisk/busybox"
+BIN_DIR="$MODDIR/bin"
+MOUNT_EXFAT="$BIN_DIR/mount.exfat-fuse"
+MKFS_EXFAT="$BIN_DIR/mkfs.exfat"
+FSCK_EXFAT="$BIN_DIR/fsck.exfat"
+BOOT_DISABLE_FLAG="$MODDIR/tk_ex_noboot"
+
+BASE_ROOT="/data/media/0"
+USER_ROOT="/mnt/user/0/emulated/0"
+STORAGE_ROOT="/storage/emulated/0"
+
+# ------------------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------------------
+
+blkid_val() {
+    printf '%s\n' "$1" | "$BB" sed -n "s/.*[[:space:]]$2=\"\([^\"]*\)\".*/\1/p"
+}
+
+disk_of() {
+    _s=${1#/dev/block/}
+    printf '%s\n' "$_s" | "$BB" sed 's/[0-9]*$//'
+}
+
+dev_majmin() {
+    _s=${1#/dev/block/}
+    _d=$(disk_of "$_s")
+    if [ "$_s" = "$_d" ]; then
+        cat "/sys/block/$_d/dev" 2>/dev/null
+    else
+        cat "/sys/block/$_d/$_s/dev" 2>/dev/null
+    fi
+}
+
+dev_sectors() {
+    _s=${1#/dev/block/}
+    _d=$(disk_of "$_s")
+    if [ "$_s" = "$_d" ]; then
+        cat "/sys/block/$_d/size" 2>/dev/null
+    else
+        cat "/sys/block/$_d/$_s/size" 2>/dev/null
+    fi
+}
+
+sectors_to_human() {
+    "$BB" awk -v s="${1:-0}" 'BEGIN {
+        b = s * 512.0;
+        if (b >= 1099511627776) printf "%.1f TiB (%.1f TB)", b/1099511627776, b/1e12;
+        else if (b >= 1073741824) printf "%.1f GiB (%.1f GB)", b/1073741824, b/1e9;
+        else if (b >= 1048576) printf "%.1f MiB", b/1048576;
+        else printf "%.0f B", b;
+    }'
+}
+
+get_usb_sysfs() {
+    _d="$1"
+    _cur=$(readlink -f "/sys/block/$_d/device" 2>/dev/null)
+    while [ -n "$_cur" ] && [ "$_cur" != "/" ]; do
+        if [ -f "$_cur/idVendor" ] && [ -f "$_cur/idProduct" ]; then
+            printf '%s\n' "$_cur"
+            return 0
+        fi
+        _cur=$("$BB" dirname "$_cur")
+    done
+    return 1
+}
+
+read_attr() {
+    if [ -r "$1" ]; then
+        "$BB" tr -d '\r\n' < "$1" 2>/dev/null
+    fi
+}
+
+print_usb_identity() {
+    _d="$1"
+    _indent="${2:-    }"
+    _sys=$(get_usb_sysfs "$_d")
+    if [ -z "$_sys" ]; then
+        printf '%sUSB Hardware : (sysfs USB parent not found)\n' "$_indent"
+        return 1
+    fi
+    _vid=$(read_attr "$_sys/idVendor")
+    _pid=$(read_attr "$_sys/idProduct")
+    _mfg=$(read_attr "$_sys/manufacturer")
+    _prd=$(read_attr "$_sys/product")
+    _ser=$(read_attr "$_sys/serial")
+    _spd=$(read_attr "$_sys/speed")
+    _port=$("$BB" basename "$_sys")
+    printf '%sUSB Hardware : %s %s (VID:PID %s:%s)\n' "$_indent" "${_mfg:-Unknown}" "${_prd:-Device}" "${_vid:-????}" "${_pid:-????}"
+    printf '%sUSB Serial   : %s | Port: %s | Speed: %s Mbps\n' "$_indent" "${_ser:-n/a}" "$_port" "${_spd:-?}"
+}
+
+list_usb_targets() {
+    for _dpath in /sys/block/sd[a-z]; do
+        [ -d "$_dpath" ] || continue
+        _d=${_dpath#/sys/block/}
+        _found_part=0
+        for _ppath in "$_dpath/${_d}"[0-9]*; do
+            [ -d "$_ppath" ] || continue
+            _p=${_ppath##*/}
+            [ -b "/dev/block/$_p" ] || continue
+            printf '/dev/block/%s\n' "$_p"
+            _found_part=1
+        done
+        if [ "$_found_part" -eq 0 ] && [ -b "/dev/block/$_d" ]; then
+            printf '/dev/block/%s\n' "$_d"
+        fi
+    done
+}
+
+get_tk_mount() {
+    "$BB" awk -v mm="$1" '$3 == mm && $5 ~ /^\/data\/media\/0\// { print $5; exit }' /proc/1/mountinfo 2>/dev/null
+}
+
+get_vold_mount() {
+    "$BB" awk -v mm="$1" '$3 == mm && $5 ~ /^\/mnt\/media_rw\// { print $5; exit }' /proc/1/mountinfo 2>/dev/null
+}
+
+is_path_mounted() {
+    "$BB" awk -v p="$1" '$5 == p { f=1; exit } END { exit !f }' /proc/1/mountinfo 2>/dev/null
+}
+
+list_stale_mounts() {
+    "$BB" awk '
+        $5 ~ /^\/data\/media\/0\/[^\/]+$/ {
+            sep = 0
+            for (i = 7; i <= NF; i++) {
+                if ($i == "-") { sep = i; break }
+            }
+            if (!sep) next
+            fst = $(sep + 1)
+            src = $(sep + 2)
+            if (fst == "fuseblk" || src ~ /^\/dev\/block\/sd/) {
+                if (!seen[$5]++) print $3 "|" $5 "|" src "|" fst
+            }
+        }
+    ' /proc/1/mountinfo 2>/dev/null | while IFS='|' read -r _mm _mp _src _fst; do
+        [ -z "$_mp" ] && continue
+        _cur_mm=""
+        [ -b "$_src" ] && _cur_mm=$(dev_majmin "$_src")
+        if [ ! -b "$_src" ] || [ ! -e "/sys/dev/block/$_mm" ] || [ "$_cur_mm" != "$_mm" ]; then
+            printf '%s|%s|%s\n' "$_mp" "$_src" "$_fst"
+        fi
+    done
+}
+
+get_exfat_daemon() {
+    _dev="$1"
+    for _p in /proc/[0-9]*; do
+        [ -r "$_p/cmdline" ] || continue
+        _cmd=$("$BB" tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
+        case "$_cmd" in
+            *mount.exfat-fuse*"$_dev"*)
+                _pid=${_p#/proc/}
+                _rss=$("$BB" awk '/^VmRSS:/ {print $2; exit}' "$_p/status" 2>/dev/null)
+                printf '%s %s\n' "$_pid" "${_rss:-0}"
+                return 0
+                ;;
+        esac
+    done
+    return 1
+}
+
+df_summary() {
+    df -h "$1" 2>/dev/null | "$BB" awk 'END { if (NR >= 2 && NF >= 5) printf "%s total | %s used | %s free (%s)", $(NF-4), $(NF-3), $(NF-2), $(NF-1) }'
+}
+
+sanitize_name() {
+    _raw=$(printf '%s' "$1" | "$BB" tr ' ' '_' | "$BB" tr -cd 'A-Za-z0-9._-' | "$BB" sed 's/^[._-]*//; s/[._-]*$//' | "$BB" cut -c1-32)
+    case "$_raw" in
+        ""|Android|DCIM|Download|Downloads|Documents|Movies|Music|Notifications|Pictures|Podcasts|Ringtones|Alarms|Audiobooks|Recordings)
+            if [ -n "$_raw" ]; then
+                printf 'USB_EX_%s\n' "$_raw"
+            else
+                printf 'USB_EX\n'
+            fi
+            ;;
+        *)
+            printf '%s\n' "$_raw"
+            ;;
+    esac
+}
+
+pick_mount_name() {
+    _base=$(sanitize_name "$1")
+    _cand="$_base"
+    _n=2
+    while :; do
+        _mp="$BASE_ROOT/$_cand"
+        if is_path_mounted "$_mp"; then
+            _cand="${_base}_${_n}"
+            _n=$((_n + 1))
+            continue
+        fi
+        # Avoid shadowing an existing non-empty internal directory
+        if [ -d "$_mp" ] && [ -n "$(ls -A "$_mp" 2>/dev/null)" ]; then
+            _cand="${_base}_EX_${_n}"
+            _n=$((_n + 1))
+            continue
+        fi
+        printf '%s\n' "$_cand"
+        return 0
+    done
+}
+
+normalize_dev() {
+    case "$1" in
+        /dev/block/sd[a-z]|/dev/block/sd[a-z][0-9]*) printf '%s\n' "$1" ;;
+        sd[a-z]|sd[a-z][0-9]*) printf '/dev/block/%s\n' "$1" ;;
+        *) return 1 ;;
+    esac
+}
+
+print_format_guide() {
+    _dev="$1"
+    _fs="$2"
+    echo "    [i] Format guidance for >4 GiB recordings & cross-platform plug-and-play (exFAT):"
+    echo "        On-Stick : tk-ex format $_dev TARAK_USB"
+    echo "        Windows  : Right-click drive -> Format -> File system: exFAT -> Volume label: TARAK_USB"
+    echo "        macOS    : Disk Utility -> Erase -> Format: ExFAT (Scheme: Master Boot Record)"
+    echo "        Linux    : sudo mkfs.exfat -L TARAK_USB /dev/sdX1"
+    if [ "$_fs" = "vfat" ]; then
+        echo "        (Note: FAT32 works natively via Fire OS vold, but caps single files at 4 GiB.)"
+    fi
+}
+
+show_busy_holders() {
+    _name="$1"
+    _found=0
+    for _p in /proc/[0-9]*; do
+        _pid=${_p#/proc/}
+        [ "$_pid" = "$$" ] && continue
+        for _fd in "$_p/cwd" "$_p"/fd/*; do
+            _lnk=$(readlink "$_fd" 2>/dev/null) || continue
+            case "$_lnk" in
+                *"/$_name"|*"/$_name/"*)
+                    _comm=$(cat "$_p/comm" 2>/dev/null)
+                    echo "      PID $_pid (${_comm:-unknown}): $_lnk"
+                    _found=1
+                    break
+                    ;;
+            esac
+        done
+    done
+    [ "$_found" -eq 0 ] && echo "      (No open file descriptor matched; check active recordings or shell cwd.)"
+}
+
+# ------------------------------------------------------------------------------
+# Commands
+# ------------------------------------------------------------------------------
+
+cmd_status() {
+    SHOW_ID=0
+    for arg in "$@"; do
+        case "$arg" in
+            -i|--id|--ids) SHOW_ID=1 ;;
+            -h|--help) cmd_help; return 0 ;;
+        esac
+    done
+
+    BOOT_STATE="enabled"
+    [ -f "$BOOT_DISABLE_FLAG" ] && BOOT_STATE="disabled"
+
+    echo "=== tk-ex External Storage Status (boot auto-mount: $BOOT_STATE) ==="
+    echo "Internal /data : $(df_summary "$BASE_ROOT")"
+    echo ""
+
+    STALE=$(list_stale_mounts)
+    if [ -n "$STALE" ]; then
+        printf '%s\n' "$STALE" | while IFS='|' read -r _smp _ssrc _sfst; do
+            [ -z "$_smp" ] && continue
+            _sname=${_smp#$BASE_ROOT/}
+            printf '[!] Stale mount detected at %s/%s (%s disconnected)\n' "$STORAGE_ROOT" "$_sname" "$_ssrc"
+            echo "    Run 'tk-ex eject' to clear the stale mount, then replug or run 'tk-ex reset-usb'."
+            echo "    The drive detached without ejecting: device unplugged or USB bus drop."
+            echo ""
+        done
+    fi
+
+    TARGETS=$(list_usb_targets)
+    if [ -z "$TARGETS" ]; then
+        echo "[i] No USB storage devices detected on /dev/block/sd*."
+        echo "Tip: if a plugged-in drive is not detected, replug the drive or run 'tk-ex reset-usb' to re-initialize the USB host controller."
+        return 0
+    fi
+
+    for DEV in $TARGETS; do
+        SHORT=${DEV#/dev/block/}
+        DISK=$(disk_of "$SHORT")
+        MM=$(dev_majmin "$DEV")
+        SECS=$(dev_sectors "$DEV")
+        SIZE_H=$(sectors_to_human "$SECS")
+        BINFO=$(blkid "$DEV" 2>/dev/null)
+        FS=$(blkid_val "$BINFO" "TYPE")
+        LBL=$(blkid_val "$BINFO" "LABEL")
+        UUID=$(blkid_val "$BINFO" "UUID")
+
+        TK_MP=$(get_tk_mount "$MM")
+        VOLD_MP=$(get_vold_mount "$MM")
+
+        printf '[*] %s  (%s | FS: %s | Label: %s)\n' "$DEV" "$SIZE_H" "${FS:-unformatted}" "${LBL:-none}"
+        if [ -n "$TK_MP" ]; then
+            NAME=${TK_MP#$BASE_ROOT/}
+            BIND_STR="FUSE-only"
+            is_path_mounted "$USER_ROOT/$NAME" && BIND_STR="direct-bind (true capacity)"
+            printf '    State        : MOUNTED -> %s/%s [%s]\n' "$STORAGE_ROOT" "$NAME" "$BIND_STR"
+            printf '    Capacity     : %s\n' "$(df_summary "$TK_MP")"
+            if [ "$FS" = "exfat" ]; then
+                DAEMON=$(get_exfat_daemon "$DEV")
+                if [ -n "$DAEMON" ]; then
+                    DPID=$(printf '%s' "$DAEMON" | "$BB" awk '{print $1}')
+                    DRSS=$(printf '%s' "$DAEMON" | "$BB" awk '{print $2}')
+                    printf '    FUSE Daemon  : mount.exfat-fuse (PID %s, %s KB RSS, 0%% idle CPU)\n' "$DPID" "$DRSS"
+                fi
+            fi
+        elif [ -n "$VOLD_MP" ]; then
+            printf '    State        : MOUNTED by Fire OS vold -> %s\n' "$VOLD_MP"
+            printf '    Capacity     : %s\n' "$(df_summary "$VOLD_MP")"
+        else
+            printf '    State        : UNMOUNTED\n'
+        fi
+
+        if [ "$SHOW_ID" -eq 1 ]; then
+            print_usb_identity "$DISK" "    "
+            printf '    Volume UUID  : %s\n' "${UUID:-n/a}"
+        fi
+        echo ""
+    done
+
+    if [ "$SHOW_ID" -eq 0 ]; then
+        echo "Tip: run 'tk-ex status -i' to inspect USB hardware VID:PID, serials & UUIDs."
+    fi
+}
+
+mount_one() {
+    DEV="$1"
+    BOOT_MODE="$2"
+    SHORT=${DEV#/dev/block/}
+    MM=$(dev_majmin "$DEV")
+
+    TK_MP=$(get_tk_mount "$MM")
+    if [ -n "$TK_MP" ]; then
+        [ "$BOOT_MODE" -eq 0 ] && echo "[i] $DEV already mounted at $STORAGE_ROOT/${TK_MP#$BASE_ROOT/}"
+        return 0
+    fi
+
+    VOLD_MP=$(get_vold_mount "$MM")
+    if [ -n "$VOLD_MP" ]; then
+        if [ "$BOOT_MODE" -eq 0 ]; then
+            echo "[i] $DEV is already managed by Fire OS vold ($VOLD_MP); leaving untouched."
+            print_format_guide "$DEV" "vfat"
+        fi
+        return 0
+    fi
+
+    BINFO=$(blkid "$DEV" 2>/dev/null)
+    FS=$(blkid_val "$BINFO" "TYPE")
+    LBL=$(blkid_val "$BINFO" "LABEL")
+
+    case "$FS" in
+        exfat)
+            if [ ! -x "$MOUNT_EXFAT" ]; then
+                echo "[!] Missing executable $MOUNT_EXFAT"
+                return 1
+            fi
+            NAME=$(pick_mount_name "$LBL")
+            BASE_MP="$BASE_ROOT/$NAME"
+            USER_MP="$USER_ROOT/$NAME"
+            mkdir -p "$BASE_MP" || return 1
+
+            OUT=$("$MOUNT_EXFAT" -o uid=1023,gid=9997,umask=0000,noatime "$DEV" "$BASE_MP" 2>&1)
+            RC=$?
+            if [ "$RC" -ne 0 ] || ! is_path_mounted "$BASE_MP"; then
+                echo "[!] Failed to mount exFAT $DEV: $OUT"
+                rmdir "$BASE_MP" 2>/dev/null
+                return 1
+            fi
+
+            [ -d "$USER_MP" ] || mkdir -p "$USER_MP" 2>/dev/null
+            if ! mount -o bind "$BASE_MP" "$USER_MP" 2>/dev/null; then
+                echo "[!] Bind-mount to $USER_MP failed; rolling back $BASE_MP"
+                umount "$BASE_MP" 2>/dev/null
+                rmdir "$BASE_MP" 2>/dev/null
+                return 1
+            fi
+
+            [ "$BOOT_MODE" -eq 0 ] && echo "[+] Mounted $DEV (exFAT) -> $STORAGE_ROOT/$NAME ($(df_summary "$BASE_MP"))"
+            return 0
+            ;;
+        ext4)
+            NAME=$(pick_mount_name "$LBL")
+            BASE_MP="$BASE_ROOT/$NAME"
+            mkdir -p "$BASE_MP" || return 1
+            if ! mount -t ext4 -o noatime,defcontext=u:object_r:media_rw_data_file:s0 "$DEV" "$BASE_MP" 2>/dev/null; then
+                echo "[!] Failed to mount ext4 $DEV"
+                rmdir "$BASE_MP" 2>/dev/null
+                return 1
+            fi
+            [ "$BOOT_MODE" -eq 0 ] && echo "[+] Mounted $DEV (ext4, Linux-only fallback) -> $STORAGE_ROOT/$NAME ($(df_summary "$BASE_MP"))"
+            return 0
+            ;;
+        vfat)
+            if [ "$BOOT_MODE" -eq 0 ]; then
+                echo "[i] $DEV is FAT32 (vfat); normally handled by Fire OS vold."
+                print_format_guide "$DEV" "vfat"
+            fi
+            return 0
+            ;;
+        "")
+            if [ "$BOOT_MODE" -eq 0 ]; then
+                echo "[!] $DEV has no recognized filesystem (raw/unformatted)."
+                print_format_guide "$DEV" "raw"
+            fi
+            return 0
+            ;;
+        *)
+            if [ "$BOOT_MODE" -eq 0 ]; then
+                echo "[!] $DEV uses unsupported filesystem '$FS'."
+                print_format_guide "$DEV" "$FS"
+            fi
+            return 0
+            ;;
+    esac
+}
+
+cmd_mount() {
+    BOOT_MODE=0
+    TARGET_DEV=""
+    for arg in "$@"; do
+        case "$arg" in
+            --boot) BOOT_MODE=1 ;;
+            -h|--help) cmd_help; return 0 ;;
+            *) TARGET_DEV="$arg" ;;
+        esac
+    done
+
+    if [ "$BOOT_MODE" -eq 1 ]; then
+        [ -f "$BOOT_DISABLE_FLAG" ] && return 0
+        # Brief wait for Android emulated storage during boot, then exit immediately if no USB drives
+        _tries=0
+        while [ ! -d "$USER_ROOT" ] && [ "$_tries" -lt 15 ]; do
+            sleep 2
+            _tries=$((_tries + 1))
+        done
+        [ -d "$USER_ROOT" ] || return 0
+    fi
+
+    if [ -n "$TARGET_DEV" ]; then
+        DEV=$(normalize_dev "$TARGET_DEV") || { echo "[!] Invalid device '$TARGET_DEV' (expected /dev/block/sdX or sdX1)"; return 1; }
+        [ -b "$DEV" ] || { echo "[!] Block device not found: $DEV"; return 1; }
+        mount_one "$DEV" "$BOOT_MODE"
+        return $?
+    fi
+
+    TARGETS=$(list_usb_targets)
+    if [ -z "$TARGETS" ]; then
+        [ "$BOOT_MODE" -eq 0 ] && echo "[i] No USB storage devices detected on /dev/block/sd*."
+        return 0
+    fi
+
+    RC=0
+    for DEV in $TARGETS; do
+        mount_one "$DEV" "$BOOT_MODE" || RC=1
+    done
+    return $RC
+}
+
+eject_one() {
+    DEV="$1"
+    MM=$(dev_majmin "$DEV")
+    TK_MP=$(get_tk_mount "$MM")
+    VOLD_MP=$(get_vold_mount "$MM")
+
+    if [ -n "$TK_MP" ]; then
+        NAME=${TK_MP#$BASE_ROOT/}
+        USER_MP="$USER_ROOT/$NAME"
+        echo "[*] Flushing buffers for $DEV ($NAME)..."
+        sync
+
+        if is_path_mounted "$USER_MP"; then
+            if ! umount "$USER_MP" 2>/dev/null; then
+                echo "[!] BUSY: Cannot unmount $USER_MP — stop active playback/recordings and retry."
+                show_busy_holders "$NAME"
+                return 1
+            fi
+        fi
+
+        if is_path_mounted "$TK_MP"; then
+            if ! umount "$TK_MP" 2>/dev/null; then
+                echo "[!] BUSY: Cannot unmount $TK_MP — a process still holds files open."
+                show_busy_holders "$NAME"
+                return 1
+            fi
+        fi
+
+        # Wait up to 3 seconds for mount.exfat-fuse daemon to exit completely
+        _w=0
+        while [ "$_w" -lt 6 ]; do
+            get_exfat_daemon "$DEV" >/dev/null || break
+            sleep 1
+            _w=$((_w + 1))
+        done
+
+        if get_exfat_daemon "$DEV" >/dev/null; then
+            echo "[!] WARNING: mount.exfat-fuse still running for $DEV; do NOT unplug yet."
+            return 1
+        fi
+
+        # Remove empty mountpoint stub so apps cannot silently write to internal /data while unplugged
+        rmdir "$TK_MP" 2>/dev/null || true
+        echo "[+] Ejected $DEV ($NAME) cleanly — SAFE TO UNPLUG."
+        return 0
+    elif [ -n "$VOLD_MP" ]; then
+        VOL_ID="public:$(printf '%s' "$MM" | "$BB" tr ':' ',')"
+        echo "[*] Requesting Fire OS vold unmount for $DEV ($VOL_ID)..."
+        sync
+        sm unmount "$VOL_ID" 2>/dev/null
+        sleep 1
+        if [ -n "$(get_vold_mount "$MM")" ]; then
+            echo "[!] vold unmount did not complete for $DEV."
+            return 1
+        fi
+        echo "[+] Ejected $DEV via vold — SAFE TO UNPLUG."
+        return 0
+    else
+        echo "[i] $DEV is not mounted — already SAFE TO UNPLUG."
+        return 0
+    fi
+}
+
+eject_stale_one() {
+    _smp="$1"
+    _ssrc="$2"
+    _sname=${_smp#$BASE_ROOT/}
+    echo "[*] Clearing stale mount at $STORAGE_ROOT/$_sname ($_ssrc disconnected)..."
+    for _p in /proc/[0-9]*; do
+        [ -r "$_p/cmdline" ] || continue
+        _cmd=$("$BB" tr '\0' ' ' < "$_p/cmdline" 2>/dev/null)
+        case "$_cmd" in
+            *mount.exfat-fuse*"$_ssrc"*|*mount.exfat-fuse*"$_smp"*)
+                _pid=${_p#/proc/}
+                kill "$_pid" 2>/dev/null || true
+                sleep 1
+                kill -9 "$_pid" 2>/dev/null || true
+                ;;
+        esac
+    done
+    for _mp in \
+        "/mnt/installer/0/emulated/0/$_sname" \
+        "/mnt/androidwritable/0/emulated/0/$_sname" \
+        "$STORAGE_ROOT/$_sname" \
+        "$USER_ROOT/$_sname" \
+        "/mnt/pass_through/0/emulated/0/$_sname" \
+        "$_smp"; do
+        while umount -l "$_mp" 2>/dev/null; do :; done
+    done
+    rmdir "$_smp" 2>/dev/null || true
+    echo "[+] Cleared stale mount $STORAGE_ROOT/$_sname."
+}
+
+cmd_eject() {
+    ARG="$1"
+    TARGETS=$(list_usb_targets)
+    STALE=$(list_stale_mounts)
+
+    if [ "$ARG" = "--all" ]; then
+        if [ -z "$TARGETS" ] && [ -z "$STALE" ]; then
+            echo "[i] No USB storage devices or stale mounts detected."
+            return 0
+        fi
+        RC=0
+        for DEV in $TARGETS; do
+            eject_one "$DEV" || RC=1
+        done
+        if [ -n "$STALE" ]; then
+            printf '%s\n' "$STALE" | while IFS='|' read -r _smp _ssrc _sfst; do
+                [ -n "$_smp" ] && eject_stale_one "$_smp" "$_ssrc"
+            done
+        fi
+        return $RC
+    fi
+
+    if [ -z "$ARG" ]; then
+        MOUNTED_LIST=""
+        COUNT=0
+        for DEV in $TARGETS; do
+            MM=$(dev_majmin "$DEV")
+            if [ -n "$(get_tk_mount "$MM")" ] || [ -n "$(get_vold_mount "$MM")" ]; then
+                MOUNTED_LIST="$MOUNTED_LIST $DEV"
+                COUNT=$((COUNT + 1))
+            fi
+        done
+        if [ "$COUNT" -eq 0 ] && [ -n "$STALE" ]; then
+            printf '%s\n' "$STALE" | while IFS='|' read -r _smp _ssrc _sfst; do
+                [ -n "$_smp" ] && eject_stale_one "$_smp" "$_ssrc"
+            done
+            return 0
+        elif [ "$COUNT" -eq 0 ]; then
+            echo "[i] No mounted USB drives — SAFE TO UNPLUG."
+            return 0
+        elif [ "$COUNT" -eq 1 ] && [ -z "$STALE" ]; then
+            for DEV in $MOUNTED_LIST; do
+                eject_one "$DEV"
+                return $?
+            done
+        else
+            echo "[!] Multiple USB drives/mounts exist. Specify a name/device or use 'tk-ex eject --all':"
+            for DEV in $MOUNTED_LIST; do
+                MM=$(dev_majmin "$DEV")
+                MP=$(get_tk_mount "$MM")
+                [ -z "$MP" ] && MP=$(get_vold_mount "$MM")
+                echo "    $DEV -> $MP"
+            done
+            if [ -n "$STALE" ]; then
+                printf '%s\n' "$STALE" | while IFS='|' read -r _smp _ssrc _sfst; do
+                    [ -n "$_smp" ] && echo "    $_ssrc -> $_smp [STALE]"
+                done
+            fi
+            return 1
+        fi
+    fi
+
+    # Match by device path or mount name (live first, then stale)
+    if DEV=$(normalize_dev "$ARG" 2>/dev/null); then
+        if [ -b "$DEV" ]; then
+            eject_one "$DEV"
+            return $?
+        fi
+        if [ -n "$STALE" ]; then
+            _hit=$(printf '%s\n' "$STALE" | "$BB" awk -F'|' -v d="$DEV" '$2 == d { print $1 "|" $2; exit }')
+            if [ -n "$_hit" ]; then
+                eject_stale_one "${_hit%%|*}" "${_hit#*|}"
+                return 0
+            fi
+        fi
+        echo "[!] Block device not found: $DEV"
+        return 1
+    fi
+
+    CLEAN_NAME=${ARG#$STORAGE_ROOT/}
+    CLEAN_NAME=${CLEAN_NAME#$BASE_ROOT/}
+    CLEAN_NAME=${CLEAN_NAME#/}
+    for DEV in $TARGETS; do
+        MM=$(dev_majmin "$DEV")
+        MP=$(get_tk_mount "$MM")
+        if [ "$MP" = "$BASE_ROOT/$CLEAN_NAME" ]; then
+            eject_one "$DEV"
+            return $?
+        fi
+    done
+
+    if [ -n "$STALE" ]; then
+        _hit=$(printf '%s\n' "$STALE" | "$BB" awk -F'|' -v mp="$BASE_ROOT/$CLEAN_NAME" '$1 == mp { print $1 "|" $2; exit }')
+        if [ -n "$_hit" ]; then
+            eject_stale_one "${_hit%%|*}" "${_hit#*|}"
+            return 0
+        fi
+    fi
+
+    echo "[!] No mounted USB drive matches '$ARG'."
+    return 1
+}
+
+cmd_check() {
+    TARGET=""
+    REPAIR=0
+    for arg in "$@"; do
+        case "$arg" in
+            --repair|-p) REPAIR=1 ;;
+            -h|--help) cmd_help; return 0 ;;
+            *) TARGET="$arg" ;;
+        esac
+    done
+
+    [ -n "$TARGET" ] || { echo "Usage: tk-ex check <dev> [--repair]"; return 1; }
+    DEV=$(normalize_dev "$TARGET") || { echo "[!] Invalid device '$TARGET' (must be /dev/block/sd*)"; return 1; }
+    [ -b "$DEV" ] || { echo "[!] Block device not found: $DEV"; return 1; }
+    [ -x "$FSCK_EXFAT" ] || { echo "[!] Missing executable $FSCK_EXFAT"; return 1; }
+
+    MM=$(dev_majmin "$DEV")
+    if [ -n "$(get_tk_mount "$MM")" ] || [ -n "$(get_vold_mount "$MM")" ]; then
+        echo "[!] Refusing to check mounted device $DEV. Run 'tk-ex eject $DEV' first."
+        return 1
+    fi
+
+    FS=$(blkid_val "$(blkid "$DEV" 2>/dev/null)" "TYPE")
+    if [ "$FS" != "exfat" ]; then
+        echo "[!] $DEV is '${FS:-unformatted}', not exFAT."
+        return 1
+    fi
+
+    if [ "$REPAIR" -eq 1 ]; then
+        echo "[*] Running fsck.exfat -p (repair) on $DEV..."
+        "$FSCK_EXFAT" -p "$DEV"
+    else
+        echo "[*] Running fsck.exfat -n (read-only check) on $DEV..."
+        "$FSCK_EXFAT" -n "$DEV"
+    fi
+}
+
+cmd_format() {
+    TARGET="$1"
+    LABEL="${2:-TARAK_USB}"
+
+    if [ -z "$TARGET" ]; then
+        echo "Usage: tk-ex format <dev> [label]"
+        echo "  Example (partition) : tk-ex format sda1 TARAK_USB"
+        echo "  Example (whole disk): tk-ex format sda TARAK_USB   (creates fresh MBR + exFAT)"
+        return 1
+    fi
+
+    DEV=$(normalize_dev "$TARGET") || { echo "[!] SAFETY ABORT: '$TARGET' is not a USB /dev/block/sd* device."; return 1; }
+    [ -b "$DEV" ] || { echo "[!] Block device not found: $DEV"; return 1; }
+    [ -x "$MKFS_EXFAT" ] || { echo "[!] Missing executable $MKFS_EXFAT"; return 1; }
+
+    # Validate exFAT label (max 11 chars, safe characters)
+    CLEAN_LBL=$(printf '%s' "$LABEL" | "$BB" tr -cd 'A-Za-z0-9_-')
+    if [ -z "$CLEAN_LBL" ] || [ "$CLEAN_LBL" != "$LABEL" ] || [ "${#CLEAN_LBL}" -gt 11 ]; then
+        echo "[!] Invalid exFAT label '$LABEL': use 1-11 characters from [A-Za-z0-9_-]."
+        return 1
+    fi
+
+    SHORT=${DEV#/dev/block/}
+    DISK=$(disk_of "$SHORT")
+    IS_WHOLE=0
+    [ "$SHORT" = "$DISK" ] && IS_WHOLE=1
+
+    # Refuse if target (or any partition on whole disk) is currently mounted
+    if [ "$IS_WHOLE" -eq 1 ]; then
+        for _check_p in "/dev/block/$DISK" /dev/block/"${DISK}"[0-9]*; do
+            [ -b "$_check_p" ] || continue
+            _cmm=$(dev_majmin "$_check_p")
+            if [ -n "$(get_tk_mount "$_cmm")" ] || [ -n "$(get_vold_mount "$_cmm")" ]; then
+                echo "[!] SAFETY ABORT: $_check_p is currently mounted. Run 'tk-ex eject $_check_p' first."
+                return 1
+            fi
+        done
+    else
+        MM=$(dev_majmin "$DEV")
+        if [ -n "$(get_tk_mount "$MM")" ] || [ -n "$(get_vold_mount "$MM")" ]; then
+            echo "[!] SAFETY ABORT: $DEV is currently mounted. Run 'tk-ex eject $DEV' first."
+            return 1
+        fi
+    fi
+
+    SECS=$(dev_sectors "$DEV")
+    SIZE_H=$(sectors_to_human "$SECS")
+    BINFO=$(blkid "$DEV" 2>/dev/null)
+    CUR_FS=$(blkid_val "$BINFO" "TYPE")
+    CUR_LBL=$(blkid_val "$BINFO" "LABEL")
+
+    echo "================================================================"
+    echo " WARNING: DESTRUCTIVE ON-DEVICE exFAT FORMAT"
+    echo "================================================================"
+    echo "  Target Device : $DEV"
+    if [ "$IS_WHOLE" -eq 1 ]; then
+        echo "  Mode          : WHOLE DISK (writes new MBR partition table + exFAT)"
+    else
+        echo "  Mode          : PARTITION (formats existing partition to exFAT)"
+    fi
+    echo "  Capacity      : $SIZE_H"
+    echo "  Current State : FS=${CUR_FS:-none} | Label=${CUR_LBL:-none}"
+    echo "  New Label     : $CLEAN_LBL"
+    print_usb_identity "$DISK" "  "
+    echo "================================================================"
+    printf "Type 'FORMAT %s' to erase and format (anything else cancels): " "$SHORT"
+    IFS= read -r CONFIRM || CONFIRM=""
+
+    if [ "$CONFIRM" != "FORMAT $SHORT" ]; then
+        echo "[i] Aborted. No data was modified."
+        return 1
+    fi
+
+    echo "[*] Formatting $DEV as exFAT (label: $CLEAN_LBL)..."
+    if [ "$IS_WHOLE" -eq 1 ]; then
+        "$MKFS_EXFAT" -P mbr -L "$CLEAN_LBL" -F "$DEV" || { echo "[!] mkfs.exfat failed."; return 1; }
+        sync
+        "$BB" blockdev --rereadpt "$DEV" 2>/dev/null || true
+        sleep 2
+        MOUNT_TARGET="/dev/block/${DISK}1"
+        [ -b "$MOUNT_TARGET" ] || MOUNT_TARGET="$DEV"
+    else
+        "$MKFS_EXFAT" -L "$CLEAN_LBL" -F "$DEV" || { echo "[!] mkfs.exfat failed."; return 1; }
+        sync
+        MOUNT_TARGET="$DEV"
+    fi
+
+    echo "[+] Format complete: $(blkid "$MOUNT_TARGET" 2>/dev/null)"
+    printf "Mount %s now? [Y/n]: " "$MOUNT_TARGET"
+    IFS= read -r ANS || ANS="n"
+    case "$ANS" in
+        ""|y|Y|yes|YES) mount_one "$MOUNT_TARGET" 0 ;;
+        *) echo "[i] Left unmounted. Run 'tk-ex mount' whenever ready." ;;
+    esac
+}
+
+cmd_boot() {
+    case "${1:-status}" in
+        on|enable)
+            rm -f "$BOOT_DISABLE_FLAG"
+            echo "[+] Boot auto-mount ENABLED (one-shot pass in service.sh)."
+            ;;
+        off|disable)
+            : > "$BOOT_DISABLE_FLAG"
+            echo "[+] Boot auto-mount DISABLED (drives will only mount manually via 'tk-ex mount')."
+            ;;
+        status)
+            if [ -f "$BOOT_DISABLE_FLAG" ]; then
+                echo "[i] Boot auto-mount: DISABLED"
+            else
+                echo "[i] Boot auto-mount: ENABLED"
+            fi
+            ;;
+        *)
+            echo "Usage: tk-ex boot [on|off|status]"
+            return 1
+            ;;
+    esac
+}
+
+cmd_reset_usb() {
+    FORCE=0
+    for arg in "$@"; do
+        case "$arg" in
+            -f|--force) FORCE=1 ;;
+            -h|--help) cmd_help; return 0 ;;
+        esac
+    done
+
+    XDRV="/sys/bus/platform/drivers/xhci-mtk"
+    XDEV=""
+    for _d in "$XDRV"/*.xhci; do
+        [ -e "$_d" ] && { XDEV=$(basename "$_d"); break; }
+    done
+    if [ -z "$XDEV" ] || [ ! -w "$XDRV/unbind" ] || [ ! -w "$XDRV/bind" ]; then
+        echo "[!] MediaTek xHCI platform controller not found under $XDRV."
+        return 1
+    fi
+
+    # Guard against resetting while a live USB drive is still mounted
+    if [ "$FORCE" -eq 0 ]; then
+        for DEV in $(list_usb_targets); do
+            MM=$(dev_majmin "$DEV")
+            if [ -n "$(get_tk_mount "$MM")" ] || [ -n "$(get_vold_mount "$MM")" ]; then
+                echo "[!] Active USB drive mounted ($DEV). Run 'tk-ex eject' first (or pass --force)."
+                return 1
+            fi
+        done
+    fi
+
+    # Warn if USB Ethernet (eth0) is active
+    ETH_UP=0
+    if [ -d /sys/class/net/eth0 ]; then
+        if ip addr show dev eth0 2>/dev/null | grep -q "inet " || [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ]; then
+            ETH_UP=1
+        fi
+    fi
+    if [ "$ETH_UP" -eq 1 ] && [ "$FORCE" -eq 0 ]; then
+        echo "[!] WARNING: USB Ethernet (eth0) appears active."
+        echo "    Resetting $XDEV will temporarily disconnect USB Ethernet and all hub devices."
+        if [ -t 0 ]; then
+            printf "Continue with USB controller reset? [y/N]: "
+            read -r _ans || return 1
+            case "$_ans" in
+                y|Y) ;;
+                *) echo "[*] Cancelled."; return 0 ;;
+            esac
+        else
+            echo "    Re-run with 'tk-ex reset-usb --force' to confirm non-interactively."
+            return 1
+        fi
+    fi
+
+    echo "[*] Re-initializing USB host controller ($XDEV)..."
+    echo "$XDEV" > "$XDRV/unbind"
+    sleep 2
+    echo "$XDEV" > "$XDRV/bind"
+    sleep 4
+
+    NEW_TARGETS=$(list_usb_targets)
+    if [ -n "$NEW_TARGETS" ]; then
+        echo "[+] USB host controller reset complete. Detected partitions:"
+        for _d in $NEW_TARGETS; do
+            echo "    $_d"
+        done
+        echo "Run 'tk-ex mount' to mount external storage."
+    else
+        echo "[i] USB host controller reset complete, but no /dev/block/sd* partitions appeared."
+        echo "    Check physical cable/power connections or power-cycle the OTG cable."
+    fi
+}
+
+cmd_help() {
+    cat << 'USAGE'
+tk-ex — Tarak External USB Storage Utility (exFAT / ext4)
+
+Usage:
+  tk-ex [status] [-i|--id]      Show USB drives, mount state & real capacity
+                                (-i prints USB VID:PID, serial, port & UUID)
+  tk-ex mount [dev]             Mount exFAT (or ext4 fallback) USB partition(s)
+  tk-ex eject [name|dev|--all]  Flush, unmount & confirm daemon exit before unplug
+  tk-ex check <dev> [--repair]  Run fsck.exfat (-n read-only, or --repair)
+  tk-ex format <dev> [label]    Safety-gated on-device exFAT format (sd* only)
+  tk-ex reset-usb [--force]     Re-initialize xHCI USB host controller (recovery)
+  tk-ex boot [on|off|status]    Toggle zero-daemon one-shot mount at boot
+USAGE
+}
+
+# ------------------------------------------------------------------------------
+# Dispatch
+# ------------------------------------------------------------------------------
+
+SUB="${1:-status}"
+[ $# -gt 0 ] && shift
+
+case "$SUB" in
+    status|-s) cmd_status "$@" ;;
+    -i|--id|--ids) cmd_status -i "$@" ;;
+    mount|m)   cmd_mount "$@" ;;
+    eject|umount|unmount|e) cmd_eject "$@" ;;
+    check|fsck) cmd_check "$@" ;;
+    format|fmt) cmd_format "$@" ;;
+    reset-usb|reset) cmd_reset_usb "$@" ;;
+    boot)      cmd_boot "$@" ;;
+    -h|--help|help) cmd_help ;;
+    *)
+        echo "[!] Unknown command: $SUB"
+        cmd_help
+        exit 1
+        ;;
+esac

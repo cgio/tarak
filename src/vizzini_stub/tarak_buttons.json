@@ -1,0 +1,18 @@
+{
+  "_notes": "Edit /sdcard/tarak_buttons.json anytime; changes apply on the next button press with no reboot. Use pipe (|) for fallback chains, e.g. ar.tvplayer.tv|SCREENSAVER.",
+  "_targets": "NONE | SETTINGS_SEARCH | MY_FIRE_TV | DISPLAY_SOUNDS | PREFERENCES | ACCESSIBILITY | NETWORK | SCREENSAVER | SLEEP | SCREENSHOT | CHORD:<group>:<ACTION> | <package.name> | <pkg/.Activity>",
+  "_examples": {
+    "live_tv_tivimate_with_fallback": "ar.tvplayer.tv|SETTINGS_SEARCH",
+    "btn_sleep_example": "SLEEP",
+    "btn_app_example": "com.teamsmart.videomanager.tv",
+    "screenshot_columns_opt_in": "Set btn_1 & btn_3 to CHORD:L:SCREENSHOT and btn_2 & btn_4 to CHORD:R:SCREENSHOT (saves lossless PNGs to /sdcard/Pictures/Screenshots/)"
+  },
+  "chord_ms": 500,
+  "recents": "SCREENSAVER",
+  "settings": "SETTINGS_SEARCH",
+  "live_tv": "SETTINGS_SEARCH",
+  "btn_1": "NONE",
+  "btn_2": "NONE",
+  "btn_3": "NONE",
+  "btn_4": "NONE"
+}

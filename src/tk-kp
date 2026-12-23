@@ -1,0 +1,48 @@
+#!/system/bin/sh
+# Tarak Key Provisioning Utility (Works in both TWRP Recovery and booted Fire OS)
+KEY_SRC="$1"
+if [ -z "$KEY_SRC" ]; then
+    for candidate in /tmp/adbkey.pub /sdcard/adbkey.pub /sdcard/Download/adbkey.pub /sdcard/Downloads/adbkey.pub; do
+        if [ -f "$candidate" ]; then
+            KEY_SRC="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$KEY_SRC" ] || [ ! -f "$KEY_SRC" ]; then
+    echo "[!] No adbkey.pub found."
+    echo "Usage:"
+    echo "  1. On PC: adb push ~/.android/adbkey.pub /tmp/adbkey.pub"
+    echo "  2. Run:   adb shell /data/adb/modules/tarak/system/bin/tk-kp"
+    exit 1
+fi
+
+mount /data 2>/dev/null
+MODPATH="/data/adb/modules/tarak"
+ADB_DIR="/data/misc/adb"
+ADB_FILE="$ADB_DIR/adb_keys"
+
+mkdir -p "$MODPATH" 2>/dev/null
+cp "$KEY_SRC" "$MODPATH/adbkey.pub"
+chown 0:0 "$MODPATH/adbkey.pub" 2>/dev/null
+chmod 0644 "$MODPATH/adbkey.pub" 2>/dev/null
+
+echo "[+] Workstation ADB public key staged in:"
+echo "    - $MODPATH/adbkey.pub (Tarak early-boot & post-FBE persistence)"
+
+if [ -d /data/misc ]; then
+    mkdir -p "$ADB_DIR" 2>/dev/null
+    KEY_VAL=$(head -n 1 "$KEY_SRC" | tr -d '\r')
+    if [ -n "$KEY_VAL" ] && ! grep -qF "$KEY_VAL" "$ADB_FILE" 2>/dev/null; then
+        echo "$KEY_VAL" >> "$ADB_FILE"
+    fi
+    chown 1000:2000 "$ADB_DIR" "$ADB_FILE" 2>/dev/null
+    chmod 2770 "$ADB_DIR" 2>/dev/null
+    chmod 0640 "$ADB_FILE" 2>/dev/null
+    restorecon -RF "$ADB_DIR" 2>/dev/null
+    chcon u:object_r:adb_keys_file:s0 "$ADB_FILE" 2>/dev/null
+    echo "    - $ADB_FILE (Android adbd keyring)"
+else
+    echo "    - /data/misc not yet created (clean FBE wipe); service.sh will inject on first boot."
+fi
