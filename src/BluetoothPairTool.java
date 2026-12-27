@@ -16,6 +16,8 @@ import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileReader;
 import java.io.InputStreamReader;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -26,6 +28,7 @@ public class BluetoothPairTool {
     private static Context systemContext = null;
     private static HandlerThread receiverThread = null;
     private static volatile String activeBondMac = null;
+    private static boolean bleOnly = false;
 
     private static final List<DiscoveredDevice> devices = new ArrayList<>();
     private static Object hidHostBinderProxy = null;
@@ -288,6 +291,11 @@ static void recordClassicHelperHit(BluetoothDevice dev, short rssi, int devType,
     }
 
     public static void main(String[] args) {
+        if (args != null) {
+            for (String a : args) {
+                if ("--ble".equals(a) || "-b".equals(a)) bleOnly = true;
+            }
+        }
         try {
             Class<?>[] preload = new Class<?>[] {
                 DiscoveredDevice.class,
@@ -346,17 +354,66 @@ private static void run() throws Exception {
             }
 
             if (adapter.isDiscovering()) adapter.cancelDiscovery();
-            System.out.println("\n[+] Pass 1/2: Classic BR/EDR Inquiry + RNR (up to 18s) (via com.tarak.bt helper)...");
-            int helperHits = runClassicHelperScan(18);
-            if (hidHostBinderProxy == null || a2dpBinderProxy == null) initProfileBindersViaPeek();
 
             BluetoothLeScanner leScanner = adapter.getBluetoothLeScanner();
             BleScannerCallback bleCallback = new BleScannerCallback();
             boolean bleStarted = startScreenOffBleScan(leScanner, bleCallback);
-            System.out.println("[+] Pass 2/2: BLE Scan 5s (started=" + bleStarted + ", Classic helper hits=" + helperHits + ")...");
+            if (bleOnly) {
+                System.out.println("\n[+] BLE-Only Scan (5s, started=" + bleStarted + ")...");
+            } else {
+                System.out.println("\n[+] Pass 1/2: BLE Scan 5s (started=" + bleStarted + ")...");
+            }
             Thread.sleep(5000);
             if (leScanner != null && bleStarted) {
                 try { leScanner.stopScan(bleCallback); } catch (Throwable ignored) {}
+            }
+
+            if (!bleOnly) {
+                List<DiscoveredDevice> fastRemotes = new ArrayList<>();
+                synchronized (devices) {
+                    for (DiscoveredDevice d : devices) {
+                        if (d.device.getBondState() == BluetoothDevice.BOND_BONDED) continue;
+                        String lowName = d.name != null ? d.name.toLowerCase() : "";
+                        if ("REMOTE".equals(d.type) || lowName.contains("fire tv") || lowName.contains("remote")) {
+                            fastRemotes.add(d);
+                        }
+                    }
+                }
+                if (!fastRemotes.isEmpty()) {
+                    Collections.sort(fastRemotes, new Comparator<DiscoveredDevice>() {
+                        @Override
+                        public int compare(DiscoveredDevice a, DiscoveredDevice b) {
+                            return Short.compare(b.rssi, a.rssi);
+                        }
+                    });
+                    System.out.println("\n======================================================================");
+                    System.out.println("  FAST-PAIR: UNBONDED REMOTE DETECTED (skipping 18s Classic wait)");
+                    System.out.println("======================================================================");
+                    for (int fi = 0; fi < fastRemotes.size(); fi++) {
+                        DiscoveredDevice fd = fastRemotes.get(fi);
+                        System.out.printf("  %2d)  %4d dBm  %-17s  [%-8s | %-10s]  \"%s\"\n",
+                            fi + 1, fd.rssi, fd.device.getAddress(), fd.transportLabel, fd.type, fd.name);
+                    }
+                    System.out.println("======================================================================");
+                    System.out.print("Pair remote now [1-" + fastRemotes.size() + "], 'q' quit, or press [Enter] for Classic scan: ");
+                    String fastChoice = reader.readLine();
+                    if (fastChoice == null || "q".equalsIgnoreCase(fastChoice.trim())) break;
+                    fastChoice = fastChoice.trim();
+                    if (!fastChoice.isEmpty()) {
+                        try {
+                            int fidx = Integer.parseInt(fastChoice) - 1;
+                            if (fidx >= 0 && fidx < fastRemotes.size()) {
+                                pairAndConnectDevice(fastRemotes.get(fidx));
+                                break;
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+
+                System.out.println("[+] Pass 2/2: Classic BR/EDR Inquiry + RNR (up to 18s) (via com.tarak.bt helper)...");
+                int helperHits = runClassicHelperScan(18);
+                if (hidHostBinderProxy == null || a2dpBinderProxy == null) initProfileBindersViaPeek();
+                System.out.println("[+] Classic BR/EDR pass complete (helper hits=" + helperHits + ").");
             }
 
             synchronized (devices) {
@@ -568,9 +625,51 @@ System.exit(0);
             else if (aclConnected) status = "ACL=OPEN / PROFILE=IDLE";
             else status = "DISCONNECTED";
 
-            System.out.printf("  * %-17s  [type=%d]  [%-23s]  \"%s\"\n",
-                d.getAddress(), d.getType(), status, d.getName() != null ? d.getName() : "<unnamed>");
+            String batTag = getDeviceBatteryTag(d);
+            System.out.printf("  * %-17s  [type=%d]  [%-23s]  \"%s\"%s\n",
+                d.getAddress(), d.getType(), status, d.getName() != null ? d.getName() : "<unnamed>", batTag);
         }
+    }
+
+    private static String getDeviceBatteryTag(BluetoothDevice d) {
+        int level = -1;
+        String mac = d.getAddress();
+        if (mac != null && !mac.isEmpty()) {
+            String[] variants = new String[] { mac.toUpperCase(), mac.toLowerCase() };
+            for (String m : variants) {
+                File capFile = new File("/sys/class/power_supply/hid-" + m + "-battery/capacity");
+                if (capFile.exists() && capFile.canRead()) {
+                    BufferedReader br = null;
+                    try {
+                        br = new BufferedReader(new FileReader(capFile));
+                        String line = br.readLine();
+                        if (line != null) {
+                            int parsed = Integer.parseInt(line.trim());
+                            if (parsed >= 0 && parsed <= 100) {
+                                level = parsed;
+                                break;
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    } finally {
+                        if (br != null) { try { br.close(); } catch (Throwable ignored) {} }
+                    }
+                }
+            }
+        }
+        if (level < 0) {
+            try {
+                Method m = BluetoothDevice.class.getMethod("getBatteryLevel");
+                Object res = m.invoke(d);
+                if (res instanceof Integer) {
+                    int parsed = (Integer) res;
+                    if (parsed >= 0 && parsed <= 100) level = parsed;
+                }
+            } catch (Throwable ignored) {}
+        }
+        if (level < 0) return "";
+        if (level <= 20) return String.format("  [BAT: %d%% LOW]", level);
+        return String.format("  [BAT: %d%%]", level);
     }
 
     private static void printDeviceTable() {

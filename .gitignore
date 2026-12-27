@@ -12,4 +12,7 @@ adbkey.pub
 tk_fw_rules.conf
 tk_ex_noboot
 tk_wi_powersave
+tk_pm_timeout
+tk_wi_mdns_on
+tk_wi_identity
 *.new

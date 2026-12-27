@@ -1,0 +1,508 @@
+#!/system/bin/sh
+# Tarak Package & Privilege Manager (tk-pm)
+# Replaces Fire OS 8's inert native Applications screen for sideloaded user apps.
+
+MOD_DIR="/data/adb/modules/tarak"
+TIMEOUT_FILE="$MOD_DIR/tk_pm_timeout"
+SELF="$0"
+[ -f "$SELF" ] || SELF="$MOD_DIR/system/bin/tk-pm"
+
+if [ "$(id -u)" -ne 0 ]; then
+    exec su -c "sh '$SELF' $*"
+fi
+
+TMP_DIR="/data/local/tmp/tk_pm_$$"
+mkdir -p "$TMP_DIR" 2>/dev/null
+trap 'rm -rf "$TMP_DIR" 2>/dev/null' EXIT INT TERM
+
+SHOW_ALL=0
+
+usage() {
+    cat << 'USAGE'
+Usage: tk-pm [command]
+  tk-pm                                Interactive package, privilege & screensaver manager
+  tk-pm list [--all]                   Print user packages and special privilege states
+  tk-pm grant  <pkg> <update|storage|overlay>
+  tk-pm revoke <pkg> <update|storage|overlay>
+  tk-pm screensaver                    Manage active screensaver (DreamService) & idle timeout
+  tk-pm --help                         Show this help
+
+Columns / Privilege Keys:
+  UPD (update)   REQUEST_INSTALL_PACKAGES — allow app to self-update / install APKs
+  USB (storage)  MANAGE_EXTERNAL_STORAGE  — allow All Files & external USB (/storage/emulated/0/<LABEL>)
+  OVL (overlay)  SYSTEM_ALERT_WINDOW      — allow drawing overlays over other apps
+USAGE
+}
+
+map_op_name() {
+    case "$1" in
+        update|install|self-update) echo "REQUEST_INSTALL_PACKAGES" ;;
+        storage|usb|files)          echo "MANAGE_EXTERNAL_STORAGE" ;;
+        overlay|draw)               echo "SYSTEM_ALERT_WINDOW" ;;
+        *)                          echo "" ;;
+    esac
+}
+
+get_op_state() {
+    _pkg="$1"
+    _op="$2"
+    _out=$(cmd appops get "$_pkg" "$_op" 2>/dev/null | tr '\n' ' ')
+    if echo "$_out" | grep -qE "(Uid mode: )?${_op}: allow"; then
+        echo "ALLOW"
+    elif echo "$_out" | grep -qE "(Uid mode: )?${_op}: (deny|ignore)"; then
+        echo "DENY"
+    else
+        echo "DEFAULT"
+    fi
+}
+
+set_op_state() {
+    _pkg="$1"
+    _op="$2"
+    _mode="$3"
+    if [ "$_mode" = "allow" ]; then
+        cmd appops set "$_pkg" "$_op" allow 2>/dev/null
+        if [ "$_op" = "MANAGE_EXTERNAL_STORAGE" ]; then
+            cmd appops set --uid "$_pkg" "$_op" allow 2>/dev/null
+        fi
+    else
+        cmd appops set "$_pkg" "$_op" default 2>/dev/null
+        cmd appops set --uid "$_pkg" "$_op" default 2>/dev/null
+    fi
+}
+
+toggle_op() {
+    _pkg="$1"
+    _op="$2"
+    _label="$3"
+    _cur=$(get_op_state "$_pkg" "$_op")
+    if [ "$_cur" = "ALLOW" ]; then
+        set_op_state "$_pkg" "$_op" default
+        _new=$(get_op_state "$_pkg" "$_op")
+        printf "[+] %s (%s): %s -> %s\n" "$_label" "$_op" "$_cur" "$_new"
+    else
+        set_op_state "$_pkg" "$_op" allow
+        _new=$(get_op_state "$_pkg" "$_op")
+        printf "[+] %s (%s): %s -> %s\n" "$_label" "$_op" "$_cur" "$_new"
+    fi
+}
+
+collect_packages() {
+    _raw="$TMP_DIR/raw_pkgs.txt"
+    _out="$TMP_DIR/pkgs.txt"
+    pm list packages -3 2>/dev/null | sed 's/^package://' | tr -d '\r' | sort > "$_raw"
+    if [ "$SHOW_ALL" -eq 1 ]; then
+        cp "$_raw" "$_out"
+    else
+        grep -vE '^(com\.amazon\..*\.overlay\.|com\.tarak\.)' "$_raw" > "$_out" 2>/dev/null || : > "$_out"
+    fi
+}
+
+resolve_launch_component() {
+    _pkg="$1"
+    _comp=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER "$_pkg" 2>/dev/null | tail -n 1 | tr -d '\r')
+    case "$_comp" in
+        */*) echo "$_comp"; return ;;
+    esac
+    _comp=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$_pkg" 2>/dev/null | tail -n 1 | tr -d '\r')
+    case "$_comp" in
+        */*) echo "$_comp"; return ;;
+    esac
+    echo ""
+}
+
+resolve_home_component() {
+    _pkg="$1"
+    _comp=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME "$_pkg" 2>/dev/null | tail -n 1 | tr -d '\r')
+    case "$_comp" in
+        "${_pkg}/"*) echo "$_comp" ;;
+        *)           echo "" ;;
+    esac
+}
+
+list_dream_services() {
+    cmd package query-services --brief -a android.service.dreams.DreamService 2>/dev/null | \
+        tr -d '\r' | grep -E '^[[:space:]]*[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.$]+' | \
+        sed 's/^[[:space:]]*//' | grep -vE '^com\.amazon\.' | sort -u
+}
+
+resolve_dream_component() {
+    _pkg="$1"
+    list_dream_services | awk -v p="${_pkg}/" 'index($0, p) == 1 {print; exit}'
+}
+
+apply_screensaver() {
+    _comp="$1"
+    settings put secure amazon_ambient_enabled 0 2>/dev/null
+    settings put secure screensaver_enabled 1 2>/dev/null
+    settings put secure screensaver_components "$_comp" 2>/dev/null
+    settings put secure screensaver_default_component "$_comp" 2>/dev/null
+    settings put secure screensaver_activate_on_sleep 1 2>/dev/null
+    settings put secure screensaver_activate_on_dock 1 2>/dev/null
+}
+
+apply_screensaver_timeout() {
+    _ms="$1"
+    settings put system screen_off_timeout "$_ms" 2>/dev/null
+    if [ -d "$MOD_DIR" ]; then
+        echo "$_ms" > "$TIMEOUT_FILE" 2>/dev/null
+    fi
+}
+
+format_ms_minutes() {
+    _ms="$1"
+    case "$_ms" in
+        ""|*[!0-9]*) echo "?" ;;
+        *)
+            _sec=$((_ms / 1000))
+            _min=$((_sec / 60))
+            _rem=$((_sec % 60))
+            if [ "$_min" -gt 0 ] && [ "$_rem" -eq 0 ]; then
+                printf "%d min (%s ms)" "$_min" "$_ms"
+            else
+                printf "%d s (%s ms)" "$_sec" "$_ms"
+            fi
+            ;;
+    esac
+}
+
+screensaver_menu() {
+    while true; do
+        list_dream_services > "$TMP_DIR/dreams.txt"
+        _dcount=$(wc -l < "$TMP_DIR/dreams.txt" | tr -d ' ')
+        _cur=$(settings get secure screensaver_default_component 2>/dev/null | tr -d '\r')
+        _en=$(settings get secure screensaver_enabled 2>/dev/null | tr -d '\r')
+        _tmo=$(settings get system screen_off_timeout 2>/dev/null | tr -d '\r')
+
+        echo ""
+        echo "=============================================================================="
+        echo "  TARAK SCREENSAVER (DreamService) & IDLE TIMEOUT"
+        echo "=============================================================================="
+        printf "  Active Screensaver : %s\n" "${_cur:-<none>}"
+        printf "  Screensaver Enabled: %s\n" "$([ "$_en" = "1" ] && echo "ON" || echo "OFF")"
+        printf "  Idle Timeout       : %s\n" "$(format_ms_minutes "$_tmo")"
+        echo "------------------------------------------------------------------------------"
+        echo "  [AVAILABLE SCREENSAVERS]"
+        if [ "$_dcount" -eq 0 ]; then
+            echo "    (None detected)"
+        else
+            _di=1
+            while IFS= read -r svc; do
+                [ -z "$svc" ] && continue
+                _tag=""
+                [ "$svc" = "$_cur" ] && _tag=" * [ACTIVE]"
+                printf "    %2d)  %s%s\n" "$_di" "$svc" "$_tag"
+                _di=$((_di + 1))
+            done < "$TMP_DIR/dreams.txt"
+        fi
+        echo "------------------------------------------------------------------------------"
+        echo "  [t] Set Idle Timeout (min)   [e] Toggle Enabled   [b] Back"
+        echo "=============================================================================="
+        if [ "$_dcount" -gt 0 ]; then
+            printf "Select [1-%s] screensaver, 't' timeout, 'e' enable/disable, 'b' back: " "$_dcount"
+        else
+            printf "Options: 't' timeout, 'e' enable/disable, 'b' back: "
+        fi
+
+        if ! read -r sact; then
+            exit 0
+        fi
+        sact=$(echo "$sact" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+        case "$sact" in
+            b|B|"") return ;;
+            q|Q)    exit 0 ;;
+            e|E)
+                if [ "$_en" = "1" ]; then
+                    settings put secure screensaver_enabled 0 2>/dev/null
+                    echo "[+] Screensaver disabled."
+                else
+                    settings put secure amazon_ambient_enabled 0 2>/dev/null
+                    settings put secure screensaver_enabled 1 2>/dev/null
+                    echo "[+] Screensaver enabled."
+                fi
+                ;;
+            t|T)
+                printf "Enter idle timeout in minutes [1-120] (e.g. 5, 10, 15; Enter to cancel): "
+                read -r mins || exit 0
+                mins=$(echo "$mins" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                case "$mins" in
+                    "") echo "[*] Cancelled." ;;
+                    *[!0-9]*) echo "[!] Enter a whole number between 1 and 120." ;;
+                    *)
+                        if [ "$mins" -ge 1 ] && [ "$mins" -le 120 ]; then
+                            _new_ms=$((mins * 60000))
+                            apply_screensaver_timeout "$_new_ms"
+                            echo "[+] Idle timeout set to ${mins} min (${_new_ms} ms) and saved across reboots."
+                        else
+                            echo "[!] Range is 1 to 120 minutes."
+                        fi
+                        ;;
+                esac
+                ;;
+            *)
+                if echo "$sact" | grep -qE '^[0-9]+$'; then
+                    if [ "$sact" -ge 1 ] && [ "$sact" -le "$_dcount" ]; then
+                        _chosen=$(sed -n "${sact}p" "$TMP_DIR/dreams.txt")
+                        if [ -n "$_chosen" ]; then
+                            apply_screensaver "$_chosen"
+                            echo "[+] Screensaver set to $_chosen (persists across reboots)."
+                        fi
+                    fi
+                fi
+                ;;
+        esac
+    done
+}
+
+get_pkg_version() {
+    dumpsys package "$1" 2>/dev/null | awk '
+        /versionName=/ { sub(/.*versionName=/, ""); sub(/[[:space:]].*/, ""); print; exit }
+    ' | tr -d '\r'
+}
+
+get_pkg_data_size() {
+    if [ -d "/data/user/0/$1" ]; then
+        du -sh "/data/user/0/$1" 2>/dev/null | awk '{print $1}'
+    else
+        echo "?"
+    fi
+}
+
+print_list_table() {
+    collect_packages
+    ps -A -o NAME 2>/dev/null | tr -d '\r' > "$TMP_DIR/procs.txt"
+
+    _total=$(wc -l < "$TMP_DIR/pkgs.txt" | tr -d ' ')
+    echo ""
+    echo "=============================================================================="
+    if [ "$SHOW_ALL" -eq 1 ]; then
+        printf "  TARAK PACKAGE & PRIVILEGE MANAGER  (%s user pkgs — showing all)\n" "$_total"
+    else
+        printf "  TARAK PACKAGE & PRIVILEGE MANAGER  (%s user apps)\n" "$_total"
+    fi
+    echo "=============================================================================="
+    printf "  %-4s %-42s %-6s %-6s %-6s %s\n" "#" "PACKAGE" "UPD" "USB" "OVL" "STATE"
+    echo "------------------------------------------------------------------------------"
+
+    if [ "$_total" -eq 0 ]; then
+        echo "  (No user packages found)"
+    else
+        _i=1
+        while IFS= read -r pkg; do
+            [ -z "$pkg" ] && continue
+            _u=$(get_op_state "$pkg" REQUEST_INSTALL_PACKAGES)
+            _s=$(get_op_state "$pkg" MANAGE_EXTERNAL_STORAGE)
+            _o=$(get_op_state "$pkg" SYSTEM_ALERT_WINDOW)
+
+            [ "$_u" = "ALLOW" ] && _uf="YES" || _uf="-"
+            [ "$_s" = "ALLOW" ] && _sf="YES" || _sf="-"
+            [ "$_o" = "ALLOW" ] && _of="YES" || _of="-"
+
+            if grep -qxF "$pkg" "$TMP_DIR/procs.txt" 2>/dev/null; then
+                _run="[RUN]"
+            else
+                _run=""
+            fi
+
+            printf "  %2d)  %-42s %-6s %-6s %-6s %s\n" "$_i" "$pkg" "$_uf" "$_sf" "$_of" "$_run"
+            _i=$((_i + 1))
+        done < "$TMP_DIR/pkgs.txt"
+    fi
+    echo "------------------------------------------------------------------------------"
+    echo "  Legend: UPD=Self-Update (Unknown Apps) | USB=All Files/USB | OVL=Overlay"
+    echo "=============================================================================="
+}
+
+manage_package() {
+    _pkg="$1"
+    while true; do
+        if ! pm path "$_pkg" >/dev/null 2>&1; then
+            echo "[!] Package $_pkg is no longer installed."
+            return
+        fi
+
+        _ver=$(get_pkg_version "$_pkg")
+        _sz=$(get_pkg_data_size "$_pkg")
+        _pid=$(pidof "$_pkg" 2>/dev/null | tr -d '\r')
+        if [ -n "$_pid" ]; then _st="RUNNING (PID $_pid)"; else _st="Stopped"; fi
+        _u=$(get_op_state "$_pkg" REQUEST_INSTALL_PACKAGES)
+        _s=$(get_op_state "$_pkg" MANAGE_EXTERNAL_STORAGE)
+        _o=$(get_op_state "$_pkg" SYSTEM_ALERT_WINDOW)
+        _home=$(resolve_home_component "$_pkg")
+        _dream=$(resolve_dream_component "$_pkg")
+
+        echo ""
+        echo "=============================================================================="
+        printf "  PACKAGE : %s\n" "$_pkg"
+        printf "  Version : %-22s  Data: %-8s  State: %s\n" "${_ver:-?}" "$_sz" "$_st"
+        echo "------------------------------------------------------------------------------"
+        echo "  [SPECIAL PRIVILEGES]"
+        printf "    [1] Self-Update (Install Unknown Apps)  : %s\n" "$_u"
+        printf "    [2] All Files / External USB Storage    : %s\n" "$_s"
+        printf "    [3] Display Over Other Apps (Overlay)   : %s\n" "$_o"
+        echo "------------------------------------------------------------------------------"
+        echo "  [APP ACTIONS]"
+        echo "    [l] Launch App              [f] Force Stop"
+        echo "    [c] Clear Cache             [d] Clear Data (wipes app settings)"
+        if [ -n "$_home" ]; then
+            printf "    [h] Set as Default Launcher (%s)\n" "$_home"
+        fi
+        if [ -n "$_dream" ]; then
+            printf "    [s] Set as Screensaver (%s)\n" "$_dream"
+        fi
+        echo "    [x] Uninstall Package       [b] Back to Package List"
+        echo "=============================================================================="
+        printf "Action: "
+        if ! read -r act; then
+            exit 0
+        fi
+        act=$(echo "$act" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+        case "$act" in
+            1) toggle_op "$_pkg" REQUEST_INSTALL_PACKAGES "Self-Update" ;;
+            2) toggle_op "$_pkg" MANAGE_EXTERNAL_STORAGE "All Files / USB Storage" ;;
+            3) toggle_op "$_pkg" SYSTEM_ALERT_WINDOW "Display Over Other Apps" ;;
+            l|L)
+                _comp=$(resolve_launch_component "$_pkg")
+                if [ -n "$_comp" ]; then
+                    echo "[+] Launching $_comp ..."
+                    am start -n "$_comp" >/dev/null 2>&1
+                else
+                    echo "[!] No launchable Leanback or Main activity found for $_pkg."
+                fi
+                ;;
+            f|F)
+                am force-stop "$_pkg" 2>/dev/null
+                echo "[+] Force-stopped $_pkg."
+                ;;
+            c|C)
+                _cleared=0
+                for _cd in "/data/user/0/$_pkg/cache" "/data/user/0/$_pkg/code_cache" "/sdcard/Android/data/$_pkg/cache"; do
+                    if [ -d "$_cd" ]; then
+                        find "$_cd" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+                        _cleared=$((_cleared + 1))
+                    fi
+                done
+                echo "[+] Cleared cache contents across $_cleared cache path(s) for $_pkg."
+                ;;
+            d|D)
+                printf "Type 'yes' to wipe ALL data/settings for %s (Enter to cancel): " "$_pkg"
+                read -r conf || exit 0
+                if [ "$conf" = "yes" ]; then
+                    pm clear "$_pkg"
+                else
+                    echo "[*] Cancelled."
+                fi
+                ;;
+            h|H)
+                if [ -n "$_home" ]; then
+                    cmd package set-home-activity "$_home"
+                    echo "[+] Default HOME launcher set to $_home."
+                else
+                    echo "[!] $_pkg does not declare a HOME launcher activity."
+                fi
+                ;;
+            s|S)
+                if [ -n "$_dream" ]; then
+                    apply_screensaver "$_dream"
+                    echo "[+] Screensaver set to $_dream (persists across reboots)."
+                else
+                    echo "[!] $_pkg does not declare a DreamService screensaver."
+                fi
+                ;;
+            x|X)
+                printf "Type 'yes' to UNINSTALL %s (Enter to cancel): " "$_pkg"
+                read -r conf || exit 0
+                if [ "$conf" = "yes" ]; then
+                    pm uninstall "$_pkg"
+                    return
+                else
+                    echo "[*] Cancelled."
+                fi
+                ;;
+            b|B|"") return ;;
+            q|Q)    exit 0 ;;
+        esac
+    done
+}
+
+# --- Non-Interactive CLI Subcommands ---
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    list)
+        [ "${2:-}" = "--all" ] && SHOW_ALL=1
+        print_list_table
+        exit 0
+        ;;
+    screensaver)
+        screensaver_menu
+        exit 0
+        ;;
+    grant|revoke)
+        _action="$1"
+        _pkg="${2:-}"
+        _alias="${3:-}"
+        _op=$(map_op_name "$_alias")
+        if [ -z "$_pkg" ] || [ -z "$_op" ]; then
+            usage
+            exit 1
+        fi
+        if ! pm path "$_pkg" >/dev/null 2>&1; then
+            echo "[!] Package not installed: $_pkg"
+            exit 1
+        fi
+        if [ "$_action" = "grant" ]; then
+            set_op_state "$_pkg" "$_op" allow
+        else
+            set_op_state "$_pkg" "$_op" default
+        fi
+        printf "[+] %s | %s -> %s\n" "$_pkg" "$_op" "$(get_op_state "$_pkg" "$_op")"
+        exit 0
+        ;;
+    "")
+        ;;
+    *)
+        echo "[!] Unknown option: $1"
+        usage
+        exit 1
+        ;;
+esac
+
+# --- Interactive Main Loop ---
+while true; do
+    print_list_table
+    _total=$(wc -l < "$TMP_DIR/pkgs.txt" | tr -d ' ')
+    echo ""
+    if [ "$_total" -gt 0 ]; then
+        printf "Select [1-%s] manage app, 's' screensaver, 'a' overlays/helpers, 'r' refresh, 'q' quit: " "$_total"
+    else
+        printf "Options: 's' screensaver, 'a' overlays/helpers, 'r' refresh, 'q' quit: "
+    fi
+
+    if ! read -r choice; then
+        exit 0
+    fi
+    choice=$(echo "$choice" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+
+    case "$choice" in
+        q|Q) exit 0 ;;
+        r|R|"") continue ;;
+        s|S) screensaver_menu; continue ;;
+        a|A)
+            if [ "$SHOW_ALL" -eq 0 ]; then SHOW_ALL=1; else SHOW_ALL=0; fi
+            continue
+            ;;
+        *)
+            if echo "$choice" | grep -qE '^[0-9]+$'; then
+                if [ "$choice" -ge 1 ] && [ "$choice" -le "$_total" ]; then
+                    _sel=$(sed -n "${choice}p" "$TMP_DIR/pkgs.txt")
+                    [ -n "$_sel" ] && manage_package "$_sel"
+                fi
+            fi
+            ;;
+    esac
+done

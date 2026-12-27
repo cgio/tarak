@@ -13,6 +13,8 @@ SAVED_FILE="/data/local/tmp/tk_wifi_saved.txt"
 TARAK_JAR="/data/adb/modules/tarak/tarak.jar"
 MOD_DIR="/data/adb/modules/tarak"
 PS_FLAG="$MOD_DIR/tk_wi_powersave"
+ID_FILE="$MOD_DIR/tk_wi_identity"
+MDNS_ON_FLAG="$MOD_DIR/tk_wi_mdns_on"
 IW="/system/bin/iw"
 [ -x "$IW" ] || IW="iw"
 SKIP_NEXT_SCAN=0
@@ -315,6 +317,96 @@ wifi_keepawake_menu() {
     esac
 }
 
+get_identity_summary() {
+    _dname=$(settings get global device_name 2>/dev/null | tr -d '\r')
+    _bname=$(settings get secure bluetooth_name 2>/dev/null | tr -d '\r')
+    _ms=$(getprop init.svc.mdnsd 2>/dev/null | tr -d '\r')
+    [ "$_ms" = "running" ] && _mstr="ON (UDP:5353)" || _mstr="OFF"
+    printf "%s (BT: %s) | mDNS: %s" "${_dname:-<unset>}" "${_bname:-<unset>}" "$_mstr"
+}
+
+apply_device_identity() {
+    _new="$1"
+    settings put global device_name "$_new" 2>/dev/null
+    settings put secure bluetooth_name "$_new" 2>/dev/null
+    setprop net.hostname "$_new" 2>/dev/null || true
+    if [ -d "$MOD_DIR" ]; then
+        printf "%s\n" "$_new" > "$ID_FILE" 2>/dev/null
+    fi
+}
+
+identity_menu() {
+    while true; do
+        _dname=$(settings get global device_name 2>/dev/null | tr -d '\r')
+        _bname=$(settings get secure bluetooth_name 2>/dev/null | tr -d '\r')
+        _hname=$(getprop net.hostname 2>/dev/null | tr -d '\r')
+        _ms=$(getprop init.svc.mdnsd 2>/dev/null | tr -d '\r')
+        [ "$_ms" = "running" ] && _mstr="RUNNING (UDP:5353)" || _mstr="STOPPED (closed)"
+
+        echo ""
+        echo "=============================================================================="
+        echo "  DEVICE IDENTITY HYGIENE & mDNS CONTROL"
+        echo "=============================================================================="
+        echo "  Customizes discoverable Device/Bluetooth/LAN names (RFC-1123 ASCII) and"
+        echo "  idle mDNS without altering ro.product.model (preserves 4K/HDR/Widevine L1)"
+        echo "  or wlan0 hardware MAC (MediaTek SDIO driver stability)."
+        echo "------------------------------------------------------------------------------"
+        printf "  Device Name    : %s\n" "${_dname:-<unset>}"
+        printf "  Bluetooth Name : %s\n" "${_bname:-<unset>}"
+        printf "  net.hostname   : %s\n" "${_hname:-<unset>}"
+        printf "  mDNS Daemon    : %s\n" "$_mstr"
+        echo "------------------------------------------------------------------------------"
+        echo "  [1] Set Custom RFC-1123 Name (1-32 chars: A-Z, a-z, 0-9, -, _)"
+        echo "  [2] Clear Custom Name (restore stock defaults)"
+        echo "  [3] Toggle mDNS Daemon (UDP:5353 — default OFF)"
+        echo "  [Enter] Back"
+        echo "------------------------------------------------------------------------------"
+        printf "Choice: "
+        read -r ich || return
+        ich=$(echo "$ich" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        case "$ich" in
+            1)
+                printf "Enter new device name [A-Za-z0-9_-] (1-32 chars, Enter to cancel): "
+                read -r new_id || return
+                new_id=$(echo "$new_id" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+                if [ -z "$new_id" ]; then
+                    echo "[*] Cancelled."
+                elif echo "$new_id" | grep -qE '^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$'; then
+                    apply_device_identity "$new_id"
+                    echo "[+] Device identity set to \"$new_id\" (persists across reboots)."
+                    echo "    Note: Live Bluetooth adapter name updates on next BT toggle or reboot."
+                else
+                    echo "[!] Invalid name. Must start with A-Z/a-z/0-9 and use only A-Z, a-z, 0-9, -, _ (max 32 chars)."
+                fi
+                ;;
+            2)
+                rm -f "$ID_FILE"
+                settings put global device_name AFTKRT 2>/dev/null
+                settings put secure bluetooth_name "Fire TV" 2>/dev/null
+                setprop net.hostname "" 2>/dev/null || true
+                echo "[+] Cleared custom name override (restored stock defaults)."
+                echo "    Note: Live Bluetooth adapter name updates on next BT toggle or reboot."
+                ;;
+            3)
+                if [ "$_ms" = "running" ]; then
+                    rm -f "$MDNS_ON_FLAG"
+                    stop mdnsd 2>/dev/null || true
+                    sleep 1
+                    echo "[+] mDNS stopped (UDP:5353 closed; persists OFF across reboots)."
+                else
+                    touch "$MDNS_ON_FLAG" 2>/dev/null || true
+                    start mdnsd 2>/dev/null || true
+                    sleep 1
+                    echo "[+] mDNS started (persists ON across reboots)."
+                fi
+                ;;
+            ""|b|B|q|Q)
+                return
+                ;;
+        esac
+    done
+}
+
 print_dashboard() {
     refresh_saved_networks
     WIFI_STATUS=$(cmd wifi status 2>/dev/null)
@@ -352,6 +444,7 @@ print_dashboard() {
     fi
     printf "  Private DNS    : %s\n" "$(get_private_dns_summary)"
     printf "  Wi-Fi KeepAwake: %s\n" "$(get_keepawake_summary)"
+    printf "  Device Identity: %s\n" "$(get_identity_summary)"
 
     echo "------------------------------------------------------------------------------"
     echo "  [SAVED WI-FI NETWORKS] (Type 's <ID>' to connect directly)"
@@ -545,9 +638,9 @@ while :; do
 
     echo ""
     if [ "${SCAN_COUNT:-0}" -gt 0 ]; then
-        printf "Select [1-%s] connect, 's <ID>' saved, 'm' manual, 't' Wi-Fi, 'd' forget, 'n' DNS, 'p' Keep-Awake, 'a' Net-ADB, 'r' rescan, 'q' quit: " "$SCAN_COUNT"
+        printf "Select [1-%s] connect, 's <ID>' saved, 'm' manual, 't' Wi-Fi, 'd' forget, 'n' DNS, 'p' Keep-Awake, 'i' ID, 'a' Net-ADB, 'r' rescan, 'q' quit: " "$SCAN_COUNT"
     else
-        printf "Options: 's <ID>' saved, 't' Wi-Fi, 'm' manual, 'd' forget, 'n' DNS, 'p' Keep-Awake, 'a' Net-ADB, 'r' rescan, 'q' quit: "
+        printf "Options: 's <ID>' saved, 't' Wi-Fi, 'm' manual, 'd' forget, 'n' DNS, 'p' Keep-Awake, 'i' ID, 'a' Net-ADB, 'r' rescan, 'q' quit: "
     fi
 
     if ! read -r choice; then
@@ -643,6 +736,10 @@ while :; do
             ;;
         p|P)
             wifi_keepawake_menu
+            SKIP_NEXT_SCAN=1
+            ;;
+        i|I)
+            identity_menu
             SKIP_NEXT_SCAN=1
             ;;
         a|A)

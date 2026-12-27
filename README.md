@@ -1,9 +1,9 @@
-# Tarak (v2.5) — First-Party Surveillance Neutralization, External exFAT Storage, Configurable Hotkeys, Native Settings, Bluetooth, Wi-Fi, Endpoint Inspector & Firewall Suite
+# Tarak (v2.5) — First-Party Surveillance Neutralization, External exFAT Storage, Configurable Hotkeys, Native Settings, Bluetooth, Wi-Fi, Package Manager & Firewall Suite
 **Target Hardware:** Amazon Fire TV Stick 4K Max 2nd Gen (`karat` / `AFTKRT` / **Fire OS 8.1.8.5** / Android 11 API 30)
-**Companion Reference:** See `TECHNICAL_REFERENCE.md` for reverse-engineered Fire OS 8 internals, decoded `fosservices.jar` and `oobe.apk` controls, `TarakVizziniStub` v5 and `TarakBtHelper` Binder-handoff architectures, static `libfuse3` / `exfatprogs` on-device chroot compilation, `tk-ex` namespace internals and live `11200000.xhci` OTG recovery, native `adbd` Wi-Fi vs. loopback behavior and `connac2x` Wi-Fi Keep-Awake ARP mechanics, the Android 11 FBE two-stage clean-flash rules, the `tk-wi` Toybox `stty` (`-g` / `iuclc`) & empty-saved-list fixes, the Kumquat remote broadcast/offline-gate audit, the WebView/HAL dependency audit, `tk-fw` static/conntrack burst-watch internals, empirical boot/runtime traps, and future-build discovery commands.
-**Release Checksums (SHA-256 — see `SHA256SUMS.txt` for the full release manifest):**
-* `Tarak-v2.5-FireOS8-TWRP.zip`: `da972d85c2c7345b136f8c0c40fd310b3e2fafcdfc65cdb8fe7818a47e3dfba4`
-* `tarak_v2.5_golden_master.tar.gz`: `450e7449485c8e7933393fdd7379ef1c10d46dcc2f60adab04419a0a69aae353`
+**Companion Reference:** See `TECHNICAL_REFERENCE.md` for reverse-engineered Fire OS 8 internals, decoded `fosservices.jar` and `oobe.apk` controls, `TarakVizziniStub` v5 and `TarakBtHelper` Binder-handoff architectures, static `libfuse3` / `exfatprogs` on-device chroot compilation, `tk-ex` namespace internals and live `11200000.xhci` OTG recovery, native `adbd` Wi-Fi vs. loopback behavior, `connac2x` Wi-Fi Keep-Awake ARP mechanics, identity/mDNS boundaries (and why `ro.product.model` and `wlan0` MAC spoofing are skipped), `tk-pm` AppOps/DreamService internals, the Android 11 FBE two-stage clean-flash rules, the `tk-wi` Toybox `stty` (`-g` / `iuclc`) & empty-saved-list fixes, the Kumquat remote broadcast/offline-gate audit, the WebView/HAL dependency audit, `tk-fw` static/conntrack burst-watch internals, empirical boot/runtime traps, and future-build discovery commands.
+**Release Archives & Checksums (SHA-256 — see `SHA256SUMS.txt` for the full release manifest):**
+* `Tarak-v2.5-FireOS8-TWRP.zip` *(flash this in TWRP — self-contained installer with `update-binary`)*: `c54d89d224b93b3019ee1fa531b9bba64adae2b6a1757bd4445d3493965805db`
+* `tarak_v2.5_golden_master.tar.gz` *(optional reference/audit archive — raw `/data/adb/modules/tarak` snapshot with personal/runtime files stripped; not flashed in TWRP)*: `2502d63dc820b22451298530dc1ac3d16013e30ec46d204ff7acb9d9bbef5f79`
 * `exfat_bin/mount.exfat-fuse`: `f8ac754c368958ddb97dda3d567eeef97cc8b4fb7d8adfb6a24404453d3e15b7`
 * `exfat_bin/mkfs.exfat`: `48549c59c94edf19416e23e7d46dcd1f60b8af0641cd20b53edb2513e2410020`
 * `exfat_bin/fsck.exfat`: `9349a9a99d847be77aeb6696855b5c0d738d4449a5cf595dffa7d38e6a0544b1`
@@ -49,7 +49,10 @@ Before flashing, note the deliberate boundaries of running Fire OS 8 without Ama
 * **Frozen OS Baseline (`8.1.8.5`) & Security Maintenance:** Because Tarak blocks monolithic Amazon OTA updates to preserve bootloader/root control and prevent telemetry re-injection, the underlying Fire OS `8.1.8.5` (Android 11 / API 30 / Linux 5.10) base remains frozen unless adapted to a newer rootable build. In practice, keep the device behind a standard NAT router, keep Network ADB toggled off via `tk-wi` (`[a]`) when not actively administering the Stick, and keep user-facing network parsers (browsers such as TV Bro/GeckoView and media players) updated independently via APK. Users who wish to audit upstream vulnerabilities against this frozen base can track the [Android Security Bulletins](https://source.android.com/docs/security/bulletin) (Android 11 / AOSP) and [MediaTek Product Security Bulletins](https://corp.mediatek.com/product-security-bulletin) (`MT8696T`), using `TECHNICAL_REFERENCE.md` as a map if porting or patching locally.
 * **No Software "Shut Down" (Intentional Omission):** Tarak deliberately omits a software power-off button or hotkey. Because a Fire TV Stick has no physical power button and Bluetooth is completely dead when powered off, the remote cannot wake a truly powered-off Stick—making a software shutdown easy to mistake for a bricked device. Use **Sleep** (via Settings Search or a mapped hotkey) for standby, or **physically unplug USB power / flip a switched outlet strip** when not in use for true zero-power isolation.
 * **No Amazon Cloud Ecosystem:** Amazon Appstore, Prime Video/Music, Alexa voice & Mic button, Smart Home/Matter (`mattercohost`), Whisperplay/DIAL/Fling casting, and Amazon ambient screensavers are permanently neutralized. Sideload standalone Android TV apps (or an independent store/updater) via ADB.
-* **Native Settings Sub-Menus:** Native Settings **Applications** (`ApplicationsActivity`) opens blank with Amazon's app-management hooks disabled (manage apps via ADB or a third-party file/app manager), and native **Controllers & Bluetooth** pairing is inactive (use `tk-bt`, Section 3).
+* **Native Settings Sub-Menus:** Native Settings **Applications** (`ApplicationsActivity`) opens blank with Amazon's app-management hooks disabled—and minimal third-party launchers (such as LauncherTV) often omit app-management panels as well—so use **`tk-pm`** (Section 7) for app lifecycle, self-update/USB permissions, default launcher, and screensaver management. Native **Controllers & Bluetooth** pairing is inactive (use **`tk-bt`**, Section 3).
+* **Hardware Identity Boundaries (`ro.product.model` & `wlan0` MAC — Intentionally Unmodified):** Tarak neutralizes the hardware DSN (`0000000000000000`), silences idle `mdnsd` (`UDP:5353`), and lets you customize discoverable Device/Bluetooth/LAN names via `tk-wi` (`[i]`), but deliberately leaves `ro.product.model` (`AFTKRT`) and the `wlan0` hardware MAC untouched:
+  * **Why `ro.product.model` stays `AFTKRT`:** Hardware Widevine L1 keys and `system_id` live in MediaTek TrustZone/RPMB; streaming apps (e.g., Netflix/Disney+) cross-check `Build.MODEL` against those TEE keys, and Fire OS 8 Dolby/HDR/audio HALs branch on `AFTKRT`/`karat`. Spoofing the model risks SD DRM downgrades or HAL instability. On the LAN, `ro.product.model` is never broadcast passively—only open Network ADB (`TCP:5555`) exposes it, which you can toggle off anytime via `tk-wi` (`[a]`).
+  * **Why `wlan0` MAC spoofing is skipped:** Fire OS 8's framework disables connected MAC randomization (`isMacRandomizationOn=false`), and `iw phy0 info` confirms the MediaTek SDIO `wlan` driver does not advertise runtime MAC randomization. Forcing `wlan0` MAC overrides risks MediaTek reconnect drops and breaks router static DHCP leases and Wi-Fi ADB IP targeting.
 * **Remote Wi-Fi ADB vs. On-Device Loopback ADB:** Remote PC-to-Stick ADB over Wi-Fi (`adb connect <IP>:5555`) works natively out of the box with no extra Magisk module. What Lab126 restricted in stock `adbd` is strictly *on-device* loopback ADB (`127.0.0.1` from local apps running on the Stick itself); if you ever rely on an on-device app that requires local `127.0.0.1` ADB, pair Tarak with a separate local-ADB fix module.
 * **External USB OTG Hardware Requirements:** OTG Host mode (`y_cable=1`) requires a properly wired Micro-USB OTG Y-cable and adequate 5V power headroom (cheap or poorly wired adapters fail to assert host mode or trigger brownout loops—see Section 6). Third-party apps that do not automatically hold All Files Access may need a one-time `appops` grant because Fire OS 8 omits `DocumentsUI`.
 * **Bluetooth Reconnect & Multipoint Behavior:** `tk-bt` runs on demand with zero background polling daemon. Bonded HID controllers/remotes and A2DP headphones automatically reconnect when they wake and page the Stick (and return audio gracefully to TV HDMI when powered off or placed back in their case). If multipoint earbuds grab a nearby phone or tablet after a Stick reboot, run `c <MAC>` inside `tk-bt` to pull the A2DP audio link back to the Stick on demand.
@@ -176,6 +179,12 @@ adb -d reboot
 > **NOTE:** If you ever need to inject or rotate `adbkey.pub` manually in TWRP after `Tarak-v2.5-FireOS8-TWRP.zip` is already installed, push `adbkey.pub` to `/tmp/adbkey.pub` and run:
 > `adb -d shell /data/adb/modules/tarak/system/bin/tk-kp`
 
+#### Upgrading / Re-Flashing In Place (Dirty Flash)
+When updating an already-provisioned Tarak Stick without running `twrp format data`, ensure at least **~1 GB free on internal `/data`** for cache/ART headroom, reboot into TWRP (`adb reboot recovery`), and run **Stage 1C only** (push `Tarak-v2.5-FireOS8-TWRP.zip` -> `twrp install` -> wipe `cache`/`dalvik` -> reboot). `update-binary` automatically preserves your existing `adbkey.pub`, `tk_fw_rules.conf`, and runtime preference flags (`tk_ex_noboot`, `tk_wi_powersave`, `tk_wi_identity`, `tk_wi_mdns_on`, `tk_pm_timeout`), while existing user apps, Private DNS, external recordings, and `/sdcard/tarak_buttons.json` remain untouched.
+
+#### Uninstalling / Reverting to Stock
+Because Tarak disables Amazon system packages via `pm disable-user` and writes persistent system/secure settings alongside its Magisk module overlay, **the cleanest way to revert completely to retail Fire OS is a clean TWRP re-flash** (run Stage 1A—`twrp format data`, `stock.bin`, matching `RS8185-3885-tz.zip`, and optionally `magisk.zip`—and stop before flashing Tarak). If you only want to remove the Magisk module overlay itself while keeping `/data`, delete `/data/adb/modules/tarak` from TWRP, though previously disabled Amazon packages will remain disabled until re-enabled or re-flashed.
+
 ### STEP 2: FIRST BOOT — WHAT TO EXPECT (BLACK SCREEN), SIDELOADING APPS & CLOCK/TIMEZONE
 
 #### Why the TV Screen is Black on First Boot
@@ -235,29 +244,36 @@ On its very first run, the `/system/bin/tk-bt` wrapper automatically installs th
 From the workstation terminal (always include `-t` so `adb` allocates an interactive TTY):
 
 ~~~bash
-# Standard launch (once Magisk auto_mount maps /system/bin/tk-bt on boot):
+# Standard launch (BLE-first + Classic BR/EDR discovery):
 adb shell -t tk-bt
+
+# Fast 5-second BLE-only scan (ideal for Fire TV remotes):
+adb shell -t tk-bt --ble
 
 # Direct module path launch (works immediately at any time):
 adb shell -t "su -c '/data/adb/modules/tarak/system/bin/tk-bt'"
 ~~~
 
+### Bonded Remote & Peripheral Battery Readout
+With Amazon's cloud/ambient UI disabled, stock low-battery remote popups do not appear on screen. Whenever `tk-bt` prints the bonded devices list, it reads `/sys/class/power_supply/hid-<MAC>-battery/capacity` directly from the Linux kernel HID driver (with a `BluetoothDevice.getBatteryLevel()` fallback for connected audio gear)—instantly displaying `[BAT: 52%]` (or `[BAT: 15% LOW]` at `<= 20%`) beside connected remotes with zero extra scanning latency.
+
 ### Pairing a New Peripheral
-1. **Preemptively stage `adb -d shell -t tk-bt` in your terminal (do not press Enter yet), then put your peripheral into active pairing mode *first*** so it is actively advertising the moment the scan begins:
+1. **Stage `adb -d shell -t tk-bt` (or `tk-bt --ble` for a remote) in your terminal, then put your peripheral into active pairing mode *first*** so it is advertising the moment the scan begins:
    * **Amazon Fire TV Remote:** Hold **Home** for ~10 seconds until the LED blinks amber.
    * **Keyboards, Mice, Gamepads, or Headphones:** Activate the peripheral's pairing mode. *(Tip for multipoint earbuds/headphones already paired to a nearby phone or tablet: temporarily disconnect or forget them on the competing host during initial pairing so they stay in active pairing mode instead of auto-grabbing the other host.)*
-2. **Immediately hit Enter to launch `tk-bt`** (`adb -d shell -t tk-bt`). It acquires live `HidHost` and `A2DP` profile binders via `TarakBtHelper`, displays all currently bonded devices alongside their active profile state (`HID=CONNECTED`, `A2DP=CONNECTED`, `ACL=OPEN / PROFILE=IDLE`, or `DISCONNECTED`), and runs a two-pass discovery scan without waking the HDMI display or triggering HDMI-CEC:
-   * **Pass 1/2 (Classic BR/EDR Inquiry + Remote Name Request, up to 18s):** Runs via `com.tarak.bt/.BtScanRunner` so Fluoride completes both the 12.8s `HCI_Inquiry` window and Remote Name Request resolution (exiting early as soon as `DISCOVERY_FINISHED` arrives).
-   * **Pass 2/2 (BLE Scan, 5s):** Runs a direct `BluetoothLeScanner` sweep for BLE remotes, keyboards, and dual-mode accessories.
-3. Verify the full device name appears (e.g., `REMOTE "Amazon Fire TV Remote"`). *(If Pass 2 caught a truncated beacon like `"AR"` or the remote's amber LED stopped blinking before pairing completed, re-hold **Home** ~10 seconds until blinking amber and press `r` to rescan.)*
+2. **Hit Enter to launch `tk-bt`**. It acquires live `HidHost` and `A2DP` profile binders via `TarakBtHelper`, displays all bonded devices alongside their active profile state (`HID=CONNECTED`, `A2DP=CONNECTED`, `ACL=OPEN / PROFILE=IDLE`, or `DISCONNECTED`) and live battery percentage, and runs a BLE-first discovery sequence without waking HDMI or triggering HDMI-CEC:
+   * **Pass 1/2 (BLE Scan, 5s):** Runs a direct `BluetoothLeScanner` sweep first. If an **unbonded** Fire TV remote is actively advertising, `tk-bt` displays a **Fast-Pair** prompt immediately at `t=5s` so you can pair well inside the remote's amber-blink window without waiting for Classic BR/EDR (press **Enter** to skip Fast-Pair and continue to Pass 2).
+   * **Pass 2/2 (Classic BR/EDR Inquiry + Remote Name Request, up to 18s):** Runs automatically via `com.tarak.bt/.BtScanRunner` when no unbonded BLE remote triggers Fast-Pair (or after pressing **Enter**), completing both the 12.8s `HCI_Inquiry` window and Remote Name Request resolution (exiting early as soon as `DISCOVERY_FINISHED` arrives).
+3. Verify the full device name appears (e.g., `REMOTE "Amazon Fire TV Remote"`). *(If the remote's amber LED stopped blinking before pairing completed, re-hold **Home** ~10 seconds until blinking amber and press `r` to rescan.)*
 4. Type the device number (`1-N`) and press **Enter**:
    * `tk-bt` automatically negotiates the cryptographic bond, runs SDP/GATT UUID discovery, writes the link key and `HidDescriptor` to `/data/misc/bluedroid/bt_config.conf`, and connects `HidHostService` (`/dev/input/event*` / `/dev/uhid`) or `A2dpService` (automatic HDMI-to-Bluetooth audio handoff).
 
-### Interactive `tk-bt` Commands
+### Interactive `tk-bt` Commands & Flags
+* **`--ble` / `-b` (CLI flag):** Run a 5-second BLE-only scan (skips Classic BR/EDR entirely). `--help` prints usage.
 * **`1` – `N`:** Pair and attach input/audio profiles for discovered device `#`.
 * **`c <MAC>`:** Force profile attachment (`HidHost` / `A2DP`) for an already-bonded MAC address (e.g., `c 00:00:AB:D0:B2:F9` to pull bonded A2DP headphones back to the Stick).
 * **`u <MAC>`:** Unbond and remove a MAC address from `bt_config.conf` (e.g., `u EF:F9:5C:8D:0D:46`).
-* **`r`:** Run a fresh two-pass Classic BR/EDR + BLE discovery scan.
+* **`r`:** Run a fresh discovery scan.
 * **`q`:** Quit `tk-bt`.
 
 ---
@@ -302,6 +318,9 @@ adb -s <STICK_IP>:5555 shell -t tk-wi
 * **`d`:** Forget/delete a saved network from Android's `WifiConfigStore.xml` by numeric Saved Network ID **or** exact saved SSID name.
 * **`n` (Private DNS / DoT):** Configure Android 11's native system-wide DNS-over-TLS (`Strict` custom hostname, `Automatic`, or `Off`) across both Wi-Fi and USB Ethernet (`eth0`) without consuming the VPN slot. Provider-agnostic by design (works with any DoT endpoint—e.g., encrypted resolvers or family-filtering resolvers for OS-level parental control without Amazon's cloud stack), validates `status{success}` live via `dumpsys dnsresolver`, and offers instant revert to `Off` if a typo or unreachable host fails TLS validation.
 * **`p` (Wi-Fi Keep-Awake):** Toggle idle 802.11 radio sleep control (`power_save off` vs. stock `power_save on`, persisted across reboots and Wi-Fi reconnects). Enabled by default so wall-powered Sticks do not drop LAN ARP broadcasts (`No route to host`) during screensaver.
+* **`i` (Device Identity Hygiene & mDNS Control):**
+  * **Opt-In Custom Name (`[1]` / `[2]`):** Strictly validates an RFC-1123 ASCII name (`[A-Za-z0-9_-]`, 1–32 chars, starting with an alphanumeric character) and applies it persistently across reboots to `global device_name`, `secure bluetooth_name`, and `net.hostname` without altering `ro.product.model` or `wlan0` MAC. Leaves stock defaults untouched unless explicitly configured (avoiding any telltale project-specific default name), and `[2]` clears the override cleanly.
+  * **mDNS Daemon (`[3]`):** Toggles `/system/bin/mdnsd` (`UDP:5353`). Stopped by default across boot and `service.sh` sweeps (since `NsdService` carries 0 active records under Tarak); opt back in anytime via `[3]` (persisted via `tk_wi_mdns_on`).
 * **`a`:** Toggle Network ADB (`TCP:5555`) on or off for the current boot session via a HUP-safe `adbd` restart.
 * **`r`:** Refresh dashboard and rescan nearby 2.4GHz / 5GHz networks.
 * **`q`:** Quit `tk-wi`.
@@ -396,7 +415,7 @@ adb shell tk-ex boot on
 * **Built-In Format Safety Gates:** `tk-ex format` enforces a strict `/dev/block/sd*` allowlist (refusing internal eMMC `/dev/block/mmcblk0*`), refuses mounted volumes until ejected, displays the target's capacity, USB hardware model, VID:PID, serial, and hub port, and requires typing `FORMAT <dev>` verbatim before writing.
 
 ### Granting External Storage Access to Third-Party Apps
-Fire OS 8 ships without Android's `DocumentsUI` file picker, so Storage Access Framework (SAF) dialogs cannot open. Apps that already request and receive All Files Access (such as TiviMate, MiXplorer, and **Just (Video) Player `-legacy`**—verified playing >4 GiB `.ts` streams directly off exFAT) see `/storage/emulated/0/<LABEL>` immediately. If another file manager or player (such as VFiles) cannot browse the mounted USB folder, grant `MANAGE_EXTERNAL_STORAGE` once over ADB and restart the app:
+Fire OS 8 ships without Android's `DocumentsUI` file picker, so Storage Access Framework (SAF) dialogs cannot open. Apps that already request and receive All Files Access (such as TiviMate, MiXplorer, and **Just (Video) Player `-legacy`**—verified playing >4 GiB `.ts` streams directly off exFAT) see `/storage/emulated/0/<LABEL>` immediately. If another file manager or player (such as VFiles) cannot browse the mounted USB folder, grant `MANAGE_EXTERNAL_STORAGE` interactively via **`tk-pm`** (Section 7), via `adb shell tk-pm grant <package.name> storage`, or directly with `appops`:
 
 ~~~bash
 # Replace <package.name> with the app's package ID (example: fr.vroot.vfiles)
@@ -405,7 +424,41 @@ adb shell "appops set <package.name> MANAGE_EXTERNAL_STORAGE allow && am force-s
 
 ---
 
-## 7. Native Settings Access, Configurable Remote Hotkeys, Power Navigation & Opt-In Lossless Screenshots
+## 7. Package, Privilege & Screensaver Management (`tk-pm`)
+
+Because native Fire OS Settings **Applications** (`ApplicationsActivity`) opens blank with Amazon's cloud hooks disabled—and minimal third-party TV launchers (such as LauncherTV) often omit app-management panels—`tk-pm` provides a clean terminal replacement with zero background daemon overhead. Since Tarak removes the Amazon Appstore, apps routinely rely on built-in self-updaters (`REQUEST_INSTALL_PACKAGES`), which `tk-pm` lets you audit and toggle alongside external USB storage (`MANAGE_EXTERNAL_STORAGE`), overlays (`SYSTEM_ALERT_WINDOW`), default `HOME` launchers, and third-party screensavers (`DreamService`).
+
+### Launching `tk-pm` & CLI Subcommands
+~~~bash
+# Interactive package, privilege & screensaver manager:
+adb shell -t tk-pm
+
+# Non-interactive status table (filters out Amazon overlays & com.tarak.* by default; add --all to include):
+adb shell tk-pm list
+
+# Grant or revoke special privileges directly from CLI (update | storage | overlay):
+adb shell tk-pm grant  org.smarttube.stable update
+adb shell tk-pm grant  fr.vroot.vfiles storage
+adb shell tk-pm revoke org.smarttube.stable update
+
+# Jump directly to the Screensaver (DreamService) & idle timeout menu:
+adb shell -t tk-pm screensaver
+
+# Usage & column legend:
+adb shell tk-pm --help
+~~~
+
+### Columns, Privileges & Per-App Actions
+* **Summary Table Columns:**
+  * **`UPD` (`update`):** `REQUEST_INSTALL_PACKAGES` — allows an app to self-update / install APKs without needing ADB for every update.
+  * **`USB` (`storage`):** `MANAGE_EXTERNAL_STORAGE` — grants All Files & external USB (`/storage/emulated/0/<LABEL>`) access (manages both UID-mode and package-mode AppOps cleanly).
+  * **`OVL` (`overlay`):** `SYSTEM_ALERT_WINDOW` — allows drawing overlays over other apps.
+* **Per-App Lifecycle Actions:** **Launch** (`LEANBACK_LAUNCHER` with `LAUNCHER` fallback), **Force Stop**, **Clear Cache** (clears cache contents across internal/external cache directories while preserving SELinux contexts), **Clear Data** (typed `yes` confirmation), **Uninstall** (typed `yes` confirmation), plus context-aware **Set as Default Launcher** (shown for apps declaring a `HOME` activity) and **Set as Screensaver** (shown for apps declaring a `DreamService`).
+* **Screensaver & Idle Timeout Persistence (`[s]`):** Auto-discovers installed non-Amazon `DreamService` components (such as AOSP `Colors` or third-party daydreams like Aerial Views), keeps `amazon_ambient_enabled=0`, and saves custom idle timeouts (`1–120` min) to `/data/adb/modules/tarak/tk_pm_timeout`. `service.sh` preserves non-Amazon screensavers and custom timeouts across reboots automatically. *(Note: `dumpsys deviceidle enabled` is `0` on wall-powered `karat`, so Doze/battery-optimization whitelisting is intentionally omitted rather than exposed as a no-op.)*
+
+---
+
+## 8. Native Settings Access, Configurable Remote Hotkeys, Power Navigation & Opt-In Lossless Screenshots
 
 On stock Fire OS 8, the classic top-level Settings card grid lives inside the disabled Amazon launcher (`com.amazon.tv.launcher`), while the underlying settings panels inside `com.amazon.tv.settings.v2` crash on startup without `com.amazon.vizzini.locale`. Tarak's 8.1 KB `TarakVizziniStub` v5 priv-app restores access to those panels, fixes third-party launcher Settings icons, and turns dead hardware remote buttons into configurable single-press or two-button chord shortcuts with zero background daemons.
 
@@ -503,7 +556,7 @@ adb shell am start -n com.amazon.tv.settings.v2/.hud.HudActivity
 
 ---
 
-## 8. Environment Verification & Telemetry Audit Commands
+## 9. Environment Verification & Telemetry Audit Commands
 
 Run this single read-only audit block over ADB (USB or Wi-Fi) to verify that all layers of Tarak's neutralization, stability guards, hotkey/BT helpers, Wi-Fi ADB masking, firewall plumbing, and static `exFAT` toolkit are active:
 
@@ -576,7 +629,7 @@ ls -la /data/adb/modules/tarak/bin/ /system/bin/tk-ex /system/bin/tk-net;
 
 ---
 
-## 9. Rebuilding Binaries & APKs From Source (Workstation & On-Device Reference)
+## 10. Rebuilding Binaries & APKs From Source (Workstation & On-Device Reference)
 
 Located in the `tarak_release_v2.5/` release tree:
 * **`src/BluetoothPairTool.java` & `src/WifiTool.java`:** Java sources for `tk-bt` (Classic BR/EDR + BLE pairing/profile attachment via `TarakBtHelper` Binder handoff, including v2.5 `classifyPeripheral` CoD decoding) and `tk-wi` (saved Wi-Fi profile activation).

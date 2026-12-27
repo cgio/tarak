@@ -374,13 +374,23 @@ setprop log.tag.WifiVendorHal S
 # setprop log.tag.Ceviche S
 # ==============================================================================
 
-# --- Lightweight AOSP Rainbow Screensaver (Colors) & Sleep Cutoff ---
-settings put secure screensaver_enabled 1 2>/dev/null
-settings put secure screensaver_components com.android.dreams.basic/.Colors 2>/dev/null
-settings put secure screensaver_default_component com.android.dreams.basic/.Colors 2>/dev/null
+# --- Lightweight AOSP Rainbow Screensaver (Colors) & Sleep Cutoff (preserves tk-pm overrides) ---
+CUR_SS=$(settings get secure screensaver_default_component 2>/dev/null | tr -d '\r')
+case "$CUR_SS" in
+    ""|null|com.amazon.*)
+        settings put secure screensaver_components com.android.dreams.basic/.Colors 2>/dev/null
+        settings put secure screensaver_default_component com.android.dreams.basic/.Colors 2>/dev/null
+        ;;
+esac
+CUR_SS_EN=$(settings get secure screensaver_enabled 2>/dev/null | tr -d '\r')
+case "$CUR_SS_EN" in
+    ""|null) settings put secure screensaver_enabled 1 2>/dev/null ;;
+esac
 settings put secure screensaver_activate_on_sleep 1 2>/dev/null
 settings put secure screensaver_activate_on_dock 1 2>/dev/null
-settings put system screen_off_timeout 300000 2>/dev/null
+TARAK_TMO=""
+[ -s /data/adb/modules/tarak/tk_pm_timeout ] && TARAK_TMO=$(head -n 1 /data/adb/modules/tarak/tk_pm_timeout 2>/dev/null | tr -cd '0-9')
+settings put system screen_off_timeout "${TARAK_TMO:-300000}" 2>/dev/null
 settings put secure sleep_timeout 1200000 2>/dev/null
 
 # --- Cancel amazon.fireos Arcus Job & Sweep PMS-Protected ParentalControls ---
@@ -417,6 +427,19 @@ appops set --uid com.tarak.vizzinistub MANAGE_EXTERNAL_STORAGE allow 2>/dev/null
 # --- Wi-Fi Keep-Awake (default ON to prevent idle ARP/ADB drops; opt-out via 'tk-wi' -> [p]) ---
 [ ! -f /data/adb/modules/tarak/tk_wi_powersave ] && /system/bin/iw dev wlan0 set power_save off 2>/dev/null
 
+# --- Device Identity Hygiene & Idle mDNS Suppression (configure via 'tk-wi' -> [i]) ---
+TARAK_ID=""
+if [ -s /data/adb/modules/tarak/tk_wi_identity ]; then
+    _cand=$(head -n 1 /data/adb/modules/tarak/tk_wi_identity 2>/dev/null | tr -d '\r')
+    echo "$_cand" | grep -qE '^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$' && TARAK_ID="$_cand"
+fi
+if [ -n "$TARAK_ID" ]; then
+    settings put global device_name "$TARAK_ID" 2>/dev/null
+    settings put secure bluetooth_name "$TARAK_ID" 2>/dev/null
+    setprop net.hostname "$TARAK_ID" 2>/dev/null
+fi
+[ ! -f /data/adb/modules/tarak/tk_wi_mdns_on ] && stop mdnsd 2>/dev/null
+
 # --- Delayed post-Wi-Fi sweep: muzzle NetWatchDog, exit WifiDiags, & prune /data/logd ---
 [ -f /dev/tarak_sweep.pid ] && kill "$(cat /dev/tarak_sweep.pid)" 2>/dev/null
 (
@@ -429,6 +452,7 @@ appops set --uid com.tarak.vizzinistub MANAGE_EXTERNAL_STORAGE allow 2>/dev/null
         am broadcast -a com.amazon.android.service.wifidiags.SET_ENABLEWIFIDIAGS --ez val false 2>/dev/null
         am broadcast -a com.amazon.android.service.wifidiags.STOP_WIFI_DIAGS 2>/dev/null
         [ ! -f /data/adb/modules/tarak/tk_wi_powersave ] && /system/bin/iw dev wlan0 set power_save off 2>/dev/null
+        [ ! -f /data/adb/modules/tarak/tk_wi_mdns_on ] && stop mdnsd 2>/dev/null
     done
     while sleep 3600; do
         rm -f /data/logd/*.txt.zip 2>/dev/null

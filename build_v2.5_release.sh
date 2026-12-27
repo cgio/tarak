@@ -28,6 +28,7 @@ for req in \
     "$V25/src/tk-fw" \
     "$V25/src/tk-wi" \
     "$V25/src/tk-bt" \
+    "$V25/src/tk-pm" \
     "$V25/src/tarak.jar" \
     "$V25/src/vizzini_stub/tarak_buttons.json" \
     "$V25/src/vizzini_stub/TarakVizziniStub.apk" \
@@ -43,6 +44,8 @@ sh -n "$V25/src/tk-kp"
 sh -n "$V25/src/tk-ex"
 sh -n "$V25/src/tk-wi"
 sh -n "$V25/src/tk-fw"
+sh -n "$V25/src/tk-bt"
+sh -n "$V25/src/tk-pm"
 
 sha256sum -c << EOH
 f8ac754c368958ddb97dda3d567eeef97cc8b4fb7d8adfb6a24404453d3e15b7  $V25/exfat_bin/mount.exfat-fuse
@@ -71,6 +74,7 @@ cp "$V25/src/tk-kp"           "$STAGE/system/bin/tk-kp"
 cp "$V25/src/tk-fw"           "$STAGE/system/bin/tk-fw"
 cp "$V25/src/tk-wi"           "$STAGE/system/bin/tk-wi"
 cp "$V25/src/tk-bt"           "$STAGE/system/bin/tk-bt"
+cp "$V25/src/tk-pm"           "$STAGE/system/bin/tk-pm"
 mkdir -p "$STAGE/system/priv-app/TarakVizziniStub"
 cp "$V25/src/vizzini_stub/TarakVizziniStub.apk" "$STAGE/system/priv-app/TarakVizziniStub/TarakVizziniStub.apk"
 chmod 0644 "$STAGE/system/priv-app/TarakVizziniStub/TarakVizziniStub.apk"
@@ -84,7 +88,7 @@ name=Tarak
 version=v2.5
 versionCode=25
 author=cgio
-description=System-level Lab126/Amazon surveillance neutralization, daemon suppression, Direct Boot unlock, configurable remote hotkeys & zero-daemon chord screenshots (TarakVizziniStub v5), full Classic BR/EDR & BLE Bluetooth + Wi-Fi/Net-ADB tools (tk-bt/TarakBtHelper/tk-wi), static libfuse3 exFAT external USB toolkit & zero-daemon auto-mount (tk-ex), WebView/OTA sinkhole hardening, and on-demand endpoint firewall (tk-fw) for Fire OS 8.1.8.5 (AFTKRT).
+description=System-level Lab126/Amazon surveillance neutralization, daemon suppression, Direct Boot unlock, configurable remote hotkeys & zero-daemon chord screenshots (TarakVizziniStub v5), BLE-first Bluetooth + battery readout (tk-bt/TarakBtHelper), Wi-Fi/DNS/identity/mDNS manager (tk-wi), package/privilege/screensaver manager (tk-pm), static libfuse3 exFAT external USB toolkit (tk-ex), WebView/OTA sinkhole hardening, and on-demand endpoint firewall (tk-fw) for Fire OS 8.1.8.5 (AFTKRT).
 EOP
 
 cat << 'EOU' > "$STAGE/META-INF/com/google/android/update-binary"
@@ -104,6 +108,15 @@ ui_print "=========================================="
 mount /data 2>/dev/null
 
 MODPATH="/data/adb/modules/tarak"
+PRESERVE="/tmp/tarak_preserve_$$"
+rm -rf "$PRESERVE"
+if [ -d "$MODPATH" ]; then
+    mkdir -p "$PRESERVE"
+    for pf in adbkey.pub tk_fw_rules.conf tk_ex_noboot tk_wi_powersave tk_wi_identity tk_wi_mdns_on tk_pm_timeout; do
+        [ -f "$MODPATH/$pf" ] && cp -a "$MODPATH/$pf" "$PRESERVE/$pf"
+    done
+fi
+
 ui_print "[+] Installing module to $MODPATH..."
 rm -rf "$MODPATH"
 mkdir -p "$MODPATH"
@@ -119,6 +132,18 @@ chmod 0755 "$MODPATH/bin/"* 2>/dev/null
 ln -sf tk-wi "$MODPATH/system/bin/tk-net"
 chcon -R u:object_r:system_file:s0 "$MODPATH/system" 2>/dev/null
 rm -rf /data/system/package_cache/*/TarakVizziniStub* 2>/dev/null
+
+if [ -d "$PRESERVE" ]; then
+    ui_print "[+] Preserving existing Tarak runtime config across in-place update..."
+    for pf in adbkey.pub tk_fw_rules.conf tk_ex_noboot tk_wi_powersave tk_wi_identity tk_wi_mdns_on tk_pm_timeout; do
+        if [ -f "$PRESERVE/$pf" ]; then
+            cp -a "$PRESERVE/$pf" "$MODPATH/$pf"
+            chown 0:0 "$MODPATH/$pf"
+            chmod 0644 "$MODPATH/$pf"
+        fi
+    done
+    rm -rf "$PRESERVE"
+fi
 
 # Automatically ingest user's adbkey.pub if pushed to /tmp or /sdcard
 for candidate in /tmp/adbkey.pub /sdcard/adbkey.pub /sdcard/Download/adbkey.pub /sdcard/Downloads/adbkey.pub; do
@@ -157,7 +182,7 @@ sh -n "$STAGE/META-INF/com/google/android/update-binary"
 
 echo ""
 echo "=== 3. PRIVACY & FBE-SAFETY ASSERTIONS ON PUBLIC ZIP STAGE ==="
-for forbidden in adbkey.pub tk_fw_rules.conf tk_ex_noboot tk_wi_powersave; do
+for forbidden in adbkey.pub tk_fw_rules.conf tk_ex_noboot tk_wi_powersave tk_wi_identity tk_wi_mdns_on tk_pm_timeout; do
     [ ! -e "$STAGE/$forbidden" ] || { echo "[!] ABORT: Personal file found: $forbidden"; exit 1; }
 done
 grep -q 'supabase\.co' "$STAGE/system/etc/hosts" && { echo "[!] ABORT: Personal hosts entry found!"; exit 1; }
@@ -174,6 +199,13 @@ grep -q 'tk_wi_powersave' "$STAGE/service.sh" || { echo "[!] ABORT: service.sh W
 grep -q 'private_dns_mode' "$STAGE/system/bin/tk-wi" || { echo "[!] ABORT: tk-wi Private DNS menu missing"; exit 1; }
 grep -q 'cmd_reset_usb' "$STAGE/system/bin/tk-ex" || { echo "[!] ABORT: tk-ex reset-usb command missing"; exit 1; }
 grep -q 'WATCH_MARK=' "$STAGE/system/bin/tk-fw" || { echo "[!] ABORT: tk-fw conntrack watcher missing"; exit 1; }
+grep -q 'identity_menu' "$STAGE/system/bin/tk-wi" || { echo "[!] ABORT: tk-wi identity menu missing"; exit 1; }
+! grep -q 'MediaBox' "$STAGE/system/bin/tk-wi" "$STAGE/service.sh" || { echo "[!] ABORT: hardcoded MediaBox default still present"; exit 1; }
+grep -q 'REQUEST_INSTALL_PACKAGES' "$STAGE/system/bin/tk-pm" || { echo "[!] ABORT: tk-pm privilege manager missing"; exit 1; }
+grep -q 'DreamService' "$STAGE/system/bin/tk-pm" || { echo "[!] ABORT: tk-pm screensaver manager missing"; exit 1; }
+grep -q 'tk_wi_mdns_on' "$STAGE/service.sh" || { echo "[!] ABORT: service.sh mDNS hook missing"; exit 1; }
+grep -q 'tk_pm_timeout' "$STAGE/service.sh" || { echo "[!] ABORT: service.sh screensaver timeout hook missing"; exit 1; }
+grep -q -- '--ble' "$STAGE/system/bin/tk-bt" || { echo "[!] ABORT: tk-bt --ble flag missing"; exit 1; }
 echo "PUBLIC_STAGE_CLEAN_AND_FBE_SAFE"
 
 echo ""
@@ -199,7 +231,7 @@ if [ "$CAPTURE_GOLDEN" = "1" ]; then
     $ADB_CMD pull /data/local/tmp/tarak_v2.5_golden_master.tar.gz "$GM_RAW" >/dev/null
     $ADB_CMD shell "rm -f /data/local/tmp/tarak_v2.5_golden_master.tar.gz"
     tar -xzf "$GM_RAW" -C "$GM_DIR"
-    rm -f "$GM_DIR/tarak/adbkey.pub" "$GM_DIR/tarak/tk_fw_rules.conf" "$GM_DIR/tarak/tk_ex_noboot" "$GM_DIR/tarak/tk_wi_powersave"
+    rm -f "$GM_DIR/tarak/adbkey.pub" "$GM_DIR/tarak/tk_fw_rules.conf" "$GM_DIR/tarak/tk_ex_noboot" "$GM_DIR/tarak/tk_wi_powersave" "$GM_DIR/tarak/tk_wi_identity" "$GM_DIR/tarak/tk_wi_mdns_on" "$GM_DIR/tarak/tk_pm_timeout"
     rm -f "$V25/tarak_v2.5_golden_master.tar.gz"
     tar --owner=0 --group=0 -C "$GM_DIR" -czf "$V25/tarak_v2.5_golden_master.tar.gz" tarak
     rm -rf "$GM_RAW" "$GM_DIR"
@@ -224,6 +256,8 @@ echo "=== 6. REFRESH SHA256SUMS.txt ==="
         src/tk-ex \
         src/tk-wi \
         src/tk-fw \
+        src/tk-bt \
+        src/tk-pm \
         src/vizzini_stub/tarak_buttons.json \
         src/BluetoothPairTool.java \
         src/tarak.jar \
